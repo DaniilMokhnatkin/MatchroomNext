@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import threading
 import time
+from ranked_scores import counters_advance, result_counters
 
 
 class Found(C.Structure):
@@ -42,13 +43,16 @@ def with_details(row, details, count):
 
 
 def reconcile_global_entry(user_entry, global_entry):
-    """Display the global row, but only corroborate matching score responses."""
+    """Keep the score and result counters from the same leaderboard row."""
     if global_entry is None:
         return dict(user_entry, global_verified=False)
-    merged = dict(global_entry, global_verified=user_entry.get('score') == global_entry.get('score'))
-    if 'details' in user_entry and 'details' not in merged:
-        merged['details'] = user_entry['details']
-    return merged
+    user_counts, global_counts = result_counters(user_entry), result_counters(global_entry)
+    matching = user_entry['score'] == global_entry['score'] and user_counts == global_counts
+    if None not in user_counts and None in global_counts:
+        return dict(user_entry, global_verified=False)
+    if counters_advance(global_counts, user_counts) and user_counts != global_counts:
+        return dict(user_entry, global_verified=False)
+    return dict(global_entry, global_verified=matching)
 
 # In service mode one process keeps a single Steamworks session for its whole
 # life, instead of every request initialising and shutting Steam down again.
@@ -319,11 +323,14 @@ def radar(season, ids):
                 time.sleep(.05)
             raise RuntimeError('Steam не ответил на запрос радара.')
 
-        found = wait(fn('ISteamUserStats_FindLeaderboard', C.c_uint64,
-                        C.c_void_p, C.c_char_p)(stats, f's{season:02d}_Multiplayer1'.encode()), Found, 1104)
         players, top = {}, []
-        leaderboard_status = 'unavailable'
-        if found.found:
+        leaderboard_status = top_status = 'unavailable'
+        try:
+            found = wait(fn('ISteamUserStats_FindLeaderboard', C.c_uint64,
+                            C.c_void_p, C.c_char_p)(stats, f's{season:02d}_Multiplayer1'.encode()), Found, 1104)
+        except RuntimeError:
+            found = None
+        if found and found.found:
             get_entry = fn('ISteamUserStats_GetDownloadedLeaderboardEntry', C.c_bool,
                            C.c_void_p, C.c_uint64, C.c_int, C.POINTER(Entry),
                            C.POINTER(C.c_int), C.c_int)
@@ -343,22 +350,35 @@ def radar(season, ids):
                             {'rank': entry.rank, 'score': entry.score}, details, entry.details_count)
                 return rows
 
-            global_rows = entries(fn('ISteamUserStats_DownloadLeaderboardEntries', C.c_uint64,
-                                  C.c_void_p, C.c_uint64, C.c_int, C.c_int, C.c_int)(
-                                      stats, found.board, 0, 1, 20))
-            top = [dict(row, steam_id=sid) for sid, row in global_rows.items() if row['rank'] <= 20]
-            top.sort(key=lambda row: row['rank'])
+            global_rows = {}
+            try:
+                global_rows = entries(fn('ISteamUserStats_DownloadLeaderboardEntries', C.c_uint64,
+                                      C.c_void_p, C.c_uint64, C.c_int, C.c_int, C.c_int)(
+                                          stats, found.board, 0, 1, 20))
+                count = fn('ISteamUserStats_GetLeaderboardEntryCount', C.c_int, C.c_void_p, C.c_uint64)(
+                    stats, found.board)
+                if count >= 0 and len(global_rows) == min(count, 20) and all(
+                        1 <= row['rank'] <= 20 for row in global_rows.values()):
+                    top_status = 'ok'
+                    top = [dict(row, steam_id=sid) for sid, row in global_rows.items()]
+                    top.sort(key=lambda row: row['rank'])
+            except RuntimeError:
+                pass
             tracked = sorted(set(ids) - set(global_rows))
-            for offset in range(0, len(tracked), 64):
-                batch = tracked[offset:offset + 64]
+            leaderboard_status = 'ok'
+            for offset in range(0, len(tracked), 100):
+                batch = tracked[offset:offset + 100]
                 array = (C.c_uint64 * len(batch))(*(int(s) for s in batch))
-                rows = entries(fn('ISteamUserStats_DownloadLeaderboardEntriesForUsers', C.c_uint64,
-                               C.c_void_p, C.c_uint64, C.POINTER(C.c_uint64), C.c_int)(
-                                   stats, found.board, array, len(batch)))
+                try:
+                    rows = entries(fn('ISteamUserStats_DownloadLeaderboardEntriesForUsers', C.c_uint64,
+                                   C.c_void_p, C.c_uint64, C.POINTER(C.c_uint64), C.c_int)(
+                                       stats, found.board, array, len(batch)))
+                except RuntimeError:
+                    leaderboard_status = 'partial' if players or global_rows else 'unavailable'
+                    break
                 players.update({sid: row for sid, row in rows.items() if sid in batch})
             # A single global response is authoritative for current top entries.
             players.update(global_rows)
-            leaderboard_status = 'ok'
 
         presence = {}
         try:
@@ -421,7 +441,7 @@ def radar(season, ids):
             # Scores remain useful even when friend presence is unavailable.
             pass
         return {'status': 'ok', 'season': season, 'checked_at': time.time(),
-                'leaderboard_status': leaderboard_status, 'top': top,
+                'leaderboard_status': leaderboard_status, 'top_status': top_status, 'top': top,
                 'players': players, 'presence': presence}
     finally:
         _shutdown(fn)
@@ -489,7 +509,6 @@ def lookup(season, ids, leader_id=None):
         found = wait(handle, Found, 1104)
         if not found.found:
             return {'status': 'unavailable', 'message': f'Таблица 1v1 сезона {season} не найдена.', 'players': {}, 'names': names}
-        count = fn('ISteamUserStats_GetLeaderboardEntryCount', C.c_int, C.c_void_p, C.c_uint64)(stats, found.board)
         array = (C.c_uint64 * len(ids))(*(int(s) for s in ids))
         handle = fn('ISteamUserStats_DownloadLeaderboardEntriesForUsers', C.c_uint64, C.c_void_p, C.c_uint64, C.POINTER(C.c_uint64), C.c_int)(stats, found.board, array, len(ids))
         downloaded = wait(handle, Downloaded, 1105)
@@ -524,10 +543,12 @@ def lookup(season, ids, leader_id=None):
                     raise RuntimeError('Steam returned a different leaderboard.')
                 for index in range(page.count):
                     entry = Entry()
-                    if not get_entry(stats, page.entries, index, C.byref(entry), None, 0):
+                    details = (C.c_int * 64)()
+                    if not get_entry(stats, page.entries, index, C.byref(entry), details, len(details)):
                         raise RuntimeError('Incomplete global leaderboard response.')
                     if str(entry.steam_id) == steam_id and entry.rank > 0:
-                        global_entry = {'rank': entry.rank, 'score': entry.score}
+                        global_entry = with_details({'rank': entry.rank, 'score': entry.score},
+                                                    details, entry.details_count)
             except Exception:
                 global_entry = None
             players[steam_id] = reconcile_global_entry(user_entry, global_entry)
@@ -544,6 +565,8 @@ def lookup(season, ids, leader_id=None):
                                 C.c_void_p, C.c_uint64, C.c_int, C.c_int, C.c_int)(
                                     stats, found.board, 1, -1, 0)
                     neighborhood = wait(around, Downloaded, 1105)
+                    if neighborhood.board != found.board:
+                        raise RuntimeError('Steam returned a different leaderboard.')
                     rows = []
                     for i in range(neighborhood.count):
                         entry = Entry()
@@ -552,7 +575,9 @@ def lookup(season, ids, leader_id=None):
                         rows.append(entry)
                     own_index = next((i for i, entry in enumerate(rows)
                                       if str(entry.steam_id) == leader_id), None)
-                    above = rows[own_index - 1] if own_index is not None and own_index > 0 else None
+                    own_row = rows[own_index] if own_index is not None else None
+                    above = (rows[own_index - 1] if own_index and own_row.rank == own['rank']
+                             and own_row.score == own['score'] else None)
                     points_needed = points_to_overtake(own.get('score'), above.score) if above else None
                     if above and above.rank > 0 and points_needed is not None:
                         own['leader_above'] = {'rank': above.rank, 'score': above.score}
@@ -565,6 +590,7 @@ def lookup(season, ids, leader_id=None):
         for sid, name in names.items():
             if sid in players:
                 players[sid]['name'] = name
+        count = fn('ISteamUserStats_GetLeaderboardEntryCount', C.c_int, C.c_void_p, C.c_uint64)(stats, found.board)
         return {'status': 'ok', 'season': season, 'mode': '1v1', 'total': count,
                 'board_id': str(found.board), 'players': players, 'names': names}
     finally:

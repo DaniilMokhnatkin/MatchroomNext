@@ -2,6 +2,8 @@
 import struct
 import tempfile
 import unittest
+from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -86,6 +88,72 @@ class ReplayCompatibilityTests(unittest.TestCase):
                 self.assertEqual(status['replay_errors'], [])
             finally:
                 history.close()
+
+    def test_ranked_win_ignores_steam_row_that_replaces_a_previous_loss(self):
+        owner, opponent = (str(0x0110000100000001 + index) for index in range(2))
+        scores = [4307, 4320, 4327, 4333, 4340]
+        now = datetime(2026, 11, 20, 3, tzinfo=timezone.utc).timestamp()
+
+        def leaderboard(score, wins, losses):
+            return {'status': 'ok', 'total': 3581,
+                    'checked_at': datetime.fromtimestamp(now, timezone.utc).isoformat(),
+                    'players': {
+                        owner: {'score': score, 'rank': 77, 'global_verified': True,
+                                'details': {'wins': wins, 'losses': losses}},
+                        opponent: {'score': 2100, 'rank': 253},
+                    }}
+
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch('game_process.forts_running', return_value=True), \
+                patch('steam_data.activity', return_value={}), \
+                patch('match_history.time.time', side_effect=lambda: now):
+            history = History(Path(temporary), [])
+            try:
+                previous_ids = []
+                for index, before in enumerate(scores):
+                    stamp = datetime.fromtimestamp(now).strftime('%Y%m%d_%H%M%S')
+                    filename = f'44_Forts_Map_{stamp}.fwr'
+                    source = str(Path(temporary) / 'users' / owner / 'replays' / filename)
+                    live, _ = history.add(replay_fixture(), filename, source, live=True, started_at=now)
+                    match_id = live['match_id']
+                    with patch('steam_data.rankings', return_value=leaderboard(before, 40 + index, 15)):
+                        history._capture_live_match_ratings()
+
+                    now += 120
+                    history.add(replay_fixture() + filename.encode(), filename, source, winner=1,
+                                outcome='winner', played_at_ns=int(now * 1e9))
+                    now += 2
+                    # For these matches Steam also served a globally corroborated row
+                    # where an existing loss had become a win. A new game adds one
+                    # result and leaves the other counter intact.
+                    disputed = leaderboard(before + 32, 41 + index, 14)
+                    with patch('steam_data.rankings', return_value=disputed):
+                        history._capture_finished_match_ratings()
+                    if index + 1 < len(scores):
+                        previous_ids.append(match_id)
+                    # The next trusted response may only arrive when the next
+                    # replay starts. It still brackets the previous result.
+                    now += 85
+
+                changes = {m['match_id']: m['rating_change'] for m in history.snapshot()['matches']}
+                self.assertEqual([changes[i]['delta'] for i in previous_ids], [13, 7, 6, 7])
+                self.assertTrue(all(changes[i]['status'] == 'confirmed' for i in previous_ids))
+                self.assertIsNone(changes[match_id]['delta'])
+                self.assertEqual(history.snapshot()['owner_last_rating']['score'], 4340)
+            finally:
+                history.close()
+
+    def test_auto_profile_follows_forts_even_after_importing_a_replay(self):
+        author, actual = (str(0x0110000100000001 + index) for index in range(2))
+        with tempfile.TemporaryDirectory() as temporary, closing(History(Path(temporary), [])) as history:
+            history.sync_steam_owner(actual)
+            history.add(replay_fixture(), '44_Forts_Copy_20261120_123000.fwr', source='import/copied.fwr')
+            self.assertEqual(history.snapshot()['owner_steam_id'], actual)
+            history.select_account('manual', author)
+            history.sync_steam_owner(actual)
+            self.assertEqual(history.snapshot()['owner_steam_id'], author)
+            history.select_account('auto')
+            self.assertEqual(history.snapshot()['owner_steam_id'], actual)
 
 
 if __name__ == '__main__':

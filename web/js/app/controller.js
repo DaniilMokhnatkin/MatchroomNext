@@ -77,16 +77,18 @@ export function playerName(player, state = store.get()) {
   return nameOf(player?.steam_id, state) || player?.name || t('player');
 }
 
-/** Owner rating for the top bar: the newest of the stored snapshot and the live board. */
+/** The service validates the owner snapshot against its match observations. */
 export function ownerRating(state = store.get()) {
   const id = ownerId(state);
   const board = state.ownerBoard?.leaderboard;
   const row = board?.players?.[id];
   const snapshot = state.app.owner_last_rating;
-  const snapshotNewer = snapshot && snapshot.observed_at * 1000 > (Date.parse(board?.checked_at) || 0);
-  const rating = snapshotNewer ? snapshot : row || snapshot;
-  const checkedAt = rating?.observed_at ? new Date(rating.observed_at * 1000) : board?.checked_at ? new Date(board.checked_at) : null;
-  return rating?.rank ? { rank: rating.rank, score: rating.score ?? null, checkedAt } : { rank: null, score: null, checkedAt };
+  const rating = snapshot || (state.app.demo ? row : null);
+  const checkedAt = rating?.observed_at ? new Date(rating.observed_at * 1000)
+    : rating && board?.checked_at ? new Date(board.checked_at) : null;
+  const fresh = !!state.app.demo || !!(checkedAt && state.app.game_activity?.game_running
+    && Date.now() - checkedAt >= 0 && Date.now() - checkedAt <= 120_000);
+  return { rank: rating?.rank ?? null, score: rating?.score ?? null, checkedAt, fresh };
 }
 
 /* ---------- Toasts and dialogs ---------- */
@@ -363,7 +365,11 @@ export async function loadOwner(force = false) {
     if (serial !== ownerRequest || ownerId(now) !== id || now.app.active_season !== season) return;
     mergeProfiles(data.profiles);
     store.set({ ownerBoard: data });
-    if (force) toast(t('ratingRefreshed'), { tone: 'success' });
+    if (force) {
+      await sync();
+      const ok = data.leaderboard?.status === 'ok' && !data.leaderboard.paused && !!data.leaderboard.players?.[id];
+      toast(t(ok ? 'ratingRefreshed' : 'refreshFailed'), { tone: ok ? 'success' : 'error' });
+    }
   } catch (error) {
     if (serial === ownerRequest && force) failure(error, 'refreshFailed');
   } finally {
@@ -584,19 +590,24 @@ export async function refreshRadar() {
   if (store.get().radarUi.refreshing) return;
   store.merge('radarUi', { refreshing: true });
   try {
-    const previous = Number(store.get().radar.checked_at) || 0;
+    const previous = Number(store.get().radar.attempted_at ?? store.get().radar.checked_at) || 0;
     let radar = await api('/api/radar?refresh=1');
     store.set({ radar });
     if (!['disabled', 'paused'].includes(radar.status)) {
-      const deadline = Date.now() + 35000;
-      while ((Number(radar.checked_at) || 0) <= previous && Date.now() < deadline && store.get().connection !== 'stopped') {
+      const deadline = Date.now() + 60000;
+      const completed = () => (Number(radar.attempted_at ?? radar.checked_at) || 0) > previous;
+      while (!completed() && Date.now() < deadline && store.get().connection !== 'stopped') {
         await new Promise(resolve => setTimeout(resolve, 1000));
         radar = await api('/api/radar');
         store.set({ radar });
         if (['disabled', 'paused'].includes(radar.status)) break;
       }
-      const ok = (Number(radar.checked_at) || 0) > previous;
-      toast(t(ok ? 'refreshed' : 'refreshFailed'), { tone: ok ? 'success' : 'error' });
+      if (!['disabled', 'paused'].includes(radar.status)) {
+        const ok = completed() && radar.status === 'ok';
+        const partial = completed() && radar.status === 'partial' && Number(radar.checked_at) > previous;
+        toast(t(ok ? 'refreshed' : partial ? 'radarPartial' : 'refreshFailed'),
+          { tone: ok ? 'success' : partial ? 'info' : 'error' });
+      }
     }
   } catch (error) {
     failure(error, 'refreshFailed');

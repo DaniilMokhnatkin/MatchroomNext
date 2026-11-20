@@ -1,18 +1,23 @@
 """Persistent match metadata and a polling watcher; never modifies replay files."""
 from __future__ import annotations
+from contextlib import closing
 import hashlib
 import json
+import logging
 from pathlib import Path
 import re
 import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
+from ranked_scores import counters_advance, result_counters
 from ranking_seasons import current_season, season_end_date
 
 RANKED_REPLAY_PATTERN = re.compile(r'^(?P<season>[1-9][0-9]{0,2})_', re.IGNORECASE)
 RATING_CONFIRMATION_SECONDS = 10 * 60
 RATING_CONFIRMATION_INTERVAL_SECONDS = 5
+RATING_CALCULATION_VERSION = 3
+RATING_UNVERIFIED = 'Steam не подтвердил изменение очков за этот матч.'
 
 
 def ranked_season(filename: str) -> int | None:
@@ -89,6 +94,10 @@ def _replay_started_at(path: Path, filename: str) -> float | None:
     return recorded_start(path, filename=filename)
 
 
+def _game_start(record):
+    return record.get('replay_started_at') or record.get('live_discovered_at') or record.get('match_epoch') or 0
+
+
 def discover_replays():
     try:
         from steam_native import locate_dll
@@ -100,6 +109,7 @@ def discover_replays():
 
 class History:
     def __init__(self, directory: Path, folders=None):
+        from replay_files import file_played_at_ns
         directory.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.db = sqlite3.connect(directory / 'history.sqlite3', check_same_thread=False)
@@ -131,6 +141,10 @@ class History:
         change_columns = {row[1] for row in self.db.execute('PRAGMA table_info(match_rating_changes)')}
         if 'calculation_version' not in change_columns:
             self.db.execute('ALTER TABLE match_rating_changes ADD COLUMN calculation_version INTEGER NOT NULL DEFAULT 0')
+        snapshot_columns = {row[1] for row in self.db.execute('PRAGMA table_info(ranking_snapshots)')}
+        for column in ('wins', 'losses', 'last_match', 'global_verified'):
+            if column not in snapshot_columns:
+                self.db.execute(f'ALTER TABLE ranking_snapshots ADD COLUMN {column} INTEGER')
         # Older Matchroom versions imported every .fwr. Keep only files that
         # use Forts' numeric ranked-season filename prefix.
         rows = self.db.execute('SELECT id, data FROM matches').fetchall()
@@ -161,7 +175,8 @@ class History:
                 try:
                     source_path = Path(source)
                     if source_path.is_file():
-                        record['played_at_ns'] = source_path.stat().st_mtime_ns
+                        if not record.get('live_discovered_at') or not record.get('played_at_ns'):
+                            record['played_at_ns'] = file_played_at_ns(source_path)
                         started_at = _replay_started_at(source_path, record.get('file', ''))
                         if started_at is not None:
                             record['replay_started_at'] = started_at
@@ -216,6 +231,7 @@ class History:
             self.language = preferred if preferred in ('ru', 'en') else 'ru'
             self.db.execute("INSERT OR REPLACE INTO settings VALUES ('language',?)", (self.language,))
             self.db.commit()
+        self._steam_owner_id = ''
         owner = self.db.execute("SELECT value FROM settings WHERE key='owner_steam_id'").fetchone()
         latest_owner = self._latest_match_owner_id()
         self.owner_steam_id = (latest_owner or
@@ -251,6 +267,7 @@ class History:
                     (record['match_id'],)).fetchall()}
                 if not ids <= captured:
                     self.live_rating_pending[record['match_id']] = (int(record['season']), sorted(ids))
+        self._repair_match_ratings(directory)
 
     def add(self, data: bytes, filename: str, source=None, winner=None, outcome=None,
             file_hash=None, played_at_ns=None, live=False, started_at=None):
@@ -390,7 +407,7 @@ class History:
         owner_start = start_rows.get(owner_id)
         ended_at = (record.get('played_at_ns') or 0) / 1_000_000_000
         actual_started = float(record.get('replay_started_at') or live_started)
-        if not reason and (not owner_start or owner_start[1] is None or
+        if not reason and (not owner_start or owner_start[1] is None or not ended_at or
                            not live_started or owner_start[2] < actual_started - 60 or
                            (ended_at and owner_start[2] >= ended_at)):
             reason = 'Нет подтверждённого снимка рейтинга владельца при начале матча.'
@@ -406,17 +423,10 @@ class History:
                                       before_rank=owner_start[0], before_score=owner_start[1],
                                       started_at=ended_at,
                                       deadline=ended_at + RATING_CONFIRMATION_SECONDS,
-                                      calculation_version=2,
+                                      calculation_version=RATING_CALCULATION_VERSION,
                                       message='Ждём обновления таблицы Steam.')
         self.rating_wake.set()
-        latest = self.db.execute(
-            'SELECT rank,score,total,observed_at FROM ranking_snapshots '
-            'WHERE season=? AND steam_id=? AND observed_at>=? ORDER BY observed_at DESC LIMIT 1',
-            (season, owner_id, ended_at)).fetchone()
-        if latest:
-            self.confirm_pending_rating_from_refresh(season, {
-                'status': 'ok', 'checked_at': datetime.fromtimestamp(latest[3], timezone.utc).isoformat(),
-                'players': {owner_id: {'rank': latest[0], 'score': latest[1]}}}, [owner_id])
+        self._reconcile_match_ratings(season, owner_id, since=ended_at)
 
     def import_file(self, path):
         from forts_replay import header_length, read_replay_winner
@@ -443,17 +453,41 @@ class History:
     def active_season(self):
         return current_season()
 
+    def _owner_rating(self, season):
+        steam_id = self.owner_steam_id
+        if not steam_id:
+            return None
+        # Keep the current card anchored to a recorded outcome or live baseline.
+        # Steam may alternate between two rows that disagree about earlier games.
+        latest = self.db.execute(
+            'SELECT m.data,c.started_at,c.status,c.observed_at FROM match_rating_changes c '
+            'JOIN matches m ON m.id=c.match_id WHERE c.season=? AND c.steam_id=? '
+            'AND c.before_score IS NOT NULL ORDER BY c.started_at DESC LIMIT 1', (season, steam_id)).fetchone()
+        anchor = None
+        if latest:
+            raw, ended, status, observed_at = latest
+            if status == 'confirmed':
+                anchor = self.db.execute(
+                    'SELECT rank,score,observed_at,wins,losses FROM ranking_snapshots '
+                    'WHERE season=? AND steam_id=? AND observed_at=?',
+                    (season, steam_id, observed_at)).fetchone()
+            if not anchor or None in anchor[3:]:
+                anchor = self._rating_baseline(json.loads(raw), season, steam_id, ended)
+        query = 'SELECT rank,score,total,observed_at FROM ranking_snapshots WHERE season=? AND steam_id=?'
+        args = (season, steam_id)
+        if anchor:
+            _, score, checked_at, wins, losses = anchor
+            query += ' AND observed_at>=? AND wins>=? AND losses>=? AND (score=? OR wins>? OR losses>?)'
+            args += (checked_at - 60, wins, losses, score, wins, losses)
+        row = self.db.execute(query + ' AND rank IS NOT NULL ORDER BY observed_at DESC LIMIT 1', args).fetchone()
+        if row:
+            return dict(zip(('rank', 'score', 'total', 'observed_at'), row))
+        return None
+
     def snapshot(self, since=None):
         with self.lock:
             active_season = self.active_season()
-            last_owner_rating = None
-            if self.owner_steam_id:
-                row = self.db.execute(
-                    'SELECT rank, score, total, observed_at FROM ranking_snapshots '
-                    'WHERE season=? AND steam_id=? ORDER BY observed_at DESC LIMIT 1',
-                    (active_season, self.owner_steam_id)).fetchone()
-                if row:
-                    last_owner_rating = {'rank': row[0], 'score': row[1], 'total': row[2], 'observed_at': row[3]}
+            last_owner_rating = self._owner_rating(active_season)
             owner_rank_gap = None
             if self.owner_steam_id:
                 row = self.db.execute(
@@ -526,16 +560,16 @@ class History:
         if not rows:
             return ''
         hidden = self._hidden_ids()
-        records = sorted((json.loads(row[0]) for row in rows), key=lambda record: (
-            int(record.get('played_at_ns') or 0),
-            float(record.get('match_epoch') or 0),
-            int(record.get('imported_at') or 0)), reverse=True)
-        # A hidden account is "not me": someone else's demo in the replay folder.
+        records = sorted((json.loads(row[0]) for row in rows), key=_game_start, reverse=True)
+        fallback = ''
         for record in records:
             owner = self._match_owner_id(record)
             if owner and owner not in hidden:
-                return owner
-        return ''
+                source = record.get('source')
+                if source and self._owner_id_from_folders([str(Path(source).parent)]) == owner:
+                    return owner
+                fallback = fallback or owner
+        return fallback
 
     def _folder_owner_id(self):
         hidden = self._hidden_ids()
@@ -548,13 +582,23 @@ class History:
     def _sync_owner_to_latest_match(self):
         if self.owner_mode == 'manual':
             return
-        owner = self._latest_match_owner_id()
+        owner = self._steam_owner_id or self._latest_match_owner_id()
+        if owner in self._hidden_ids():
+            owner = self._latest_match_owner_id()
         if not owner or owner == self.owner_steam_id:
             return
         self.owner_steam_id = owner
         self.db.execute("INSERT OR REPLACE INTO settings VALUES ('owner_steam_id',?)", (owner,))
         self.db.commit()
         self.revision += 1
+
+    def sync_steam_owner(self, steam_id):
+        if not self._valid_owner_id(steam_id):
+            return
+        with self.lock:
+            if steam_id != self._steam_owner_id:
+                self._steam_owner_id = steam_id
+                self._sync_owner_to_latest_match()
 
     def accounts(self):
         with self.lock:
@@ -608,7 +652,8 @@ class History:
                     self.db.execute("INSERT OR REPLACE INTO settings VALUES ('hidden_accounts',?)", (json.dumps(sorted(hidden)),))
             else:
                 fallback = self.owner_steam_id if self.owner_steam_id not in self._hidden_ids() else ''
-                self.owner_steam_id = (self._latest_match_owner_id() or self._folder_owner_id() or fallback)
+                steam_owner = self._steam_owner_id if self._steam_owner_id not in self._hidden_ids() else ''
+                self.owner_steam_id = (steam_owner or self._latest_match_owner_id() or self._folder_owner_id() or fallback)
             self.owner_mode = mode
             self.db.executemany('INSERT OR REPLACE INTO settings VALUES (?,?)', [
                 ('owner_mode', mode), ('owner_steam_id', self.owner_steam_id),
@@ -692,11 +737,9 @@ class History:
                 'before_score': rating[3], 'after_rank': rating[4], 'after_score': rating[5],
                 'delta': rating[6], 'observed_at': rating[7], 'message': rating[8],
             }
-            if rating[1] == 'confirmed' and not rating[9] and rating[10] < 2:
-                # Retain the old evidence in SQLite, but do not advertise the
-                # former first-changed-response heuristic as a verified delta.
+            if rating[1] == 'confirmed' and rating[10] < RATING_CALCULATION_VERSION:
                 result['rating_change'].update(status='unavailable', delta=None,
-                    message='Старый расчёт не прошёл проверку глобальной таблицы Steam.')
+                    after_rank=None, after_score=None, message=RATING_UNVERIFIED)
         else:
             result['rating_change'] = {
                 'steam_id': None, 'status': 'unavailable', 'delta': None,
@@ -704,194 +747,175 @@ class History:
             }
         return result
 
-    def record_ranking_snapshot(self, season: int, leaderboard: dict, tracked_ids=None):
-        if leaderboard.get('status') != 'ok' or not isinstance(leaderboard.get('players'), dict):
-            return 0
-        checked_at = leaderboard.get('checked_at')
-        try:
-            observed_at = datetime.fromisoformat(checked_at.replace('Z', '+00:00')).timestamp()
-        except (AttributeError, TypeError, ValueError):
-            observed_at = time.time()
-        total = leaderboard.get('total')
-        inserted = 0
-        with self.lock:
-            entries = leaderboard['players']
-            for steam_id in (tracked_ids if tracked_ids is not None else entries.keys()):
-                info = entries.get(steam_id)
-                try:
-                    rank = int(info['rank']) if info else None
-                    score = int(info['score']) if info and info.get('score') is not None else None
-                    if (rank is not None and rank < 1) or len(steam_id) != 17 or not steam_id.isdigit():
-                        continue
-                except (KeyError, TypeError, ValueError):
-                    continue
-                cursor = self.db.execute(
-                    'INSERT OR IGNORE INTO ranking_snapshots(season,steam_id,observed_at,rank,score,total) VALUES (?,?,?,?,?,?)',
-                    (int(season), steam_id, observed_at, rank, score, total))
-                inserted += cursor.rowcount
-                # Confirmed match deltas are historical facts. Later matches
-                # change the player's current score, but must not rewrite the
-                # already verified before/after scores for an earlier match.
-            self.db.commit()
-            self.confirm_pending_rating_from_refresh(season, leaderboard, tracked_ids)
-        return inserted
 
-    def confirm_pending_rating_from_refresh(self, season: int, leaderboard: dict, tracked_ids=None):
-        """Resolve a game's score difference from any Steam response, without a timer.
-
-        Another game's start is a useful boundary, not a reason to discard the
-        result. Only another completed game can make an unsplit difference
-        ambiguous. Keep every confirmed difference attached to its own replay.
-        """
-        if leaderboard.get('status') != 'ok' or not isinstance(leaderboard.get('players'), dict):
+    def record_ranking_snapshot(self, season: int, leaderboard: dict, tracked_ids=None, next_match_id=None):
+        if (leaderboard.get('status') != 'ok' or leaderboard.get('paused')
+                or not isinstance(leaderboard.get('players'), dict)):
             return 0
-        checked_at = leaderboard.get('checked_at')
         try:
-            observed_at = datetime.fromisoformat(checked_at.replace('Z', '+00:00')).timestamp()
-        except (AttributeError, TypeError, ValueError):
+            observed_at = datetime.fromisoformat(leaderboard['checked_at'].replace('Z', '+00:00')).timestamp()
+        except (AttributeError, KeyError, TypeError, ValueError):
             return 0
         entries = leaderboard['players']
-        tracked = set(tracked_ids or entries.keys())
-        confirmed = 0
+        inserted = 0
         with self.lock:
-            records = {match_id: json.loads(raw) for match_id, raw in
-                       self.db.execute('SELECT id,data FROM matches').fetchall()}
-            pending = self.db.execute(
-                "SELECT match_id,steam_id,before_rank,before_score,started_at,deadline,status,message,observed_at "
-                "FROM match_rating_changes WHERE season=? AND (status IN ('pending','unavailable') "
-                "OR (status='confirmed' AND delta=0)) ORDER BY started_at",
-                (int(season),)).fetchall()
-            for match_id, steam_id, before_rank, before_score, started_at, deadline, state, message, last_observed in pending:
-                entry = entries.get(steam_id)
-                recoverable = message in (
-                    'Steam не подтвердил обновление рейтинга в течение 10 минут.',
-                    'Следующий матч начался до подтверждения обновления рейтинга.',
-                    'Счёт Steam пока не изменился после матча.')
-                if (steam_id not in tracked or not entry or
-                        before_score is None or observed_at < started_at or
-                        (state == 'unavailable' and not recoverable) or
-                        (state == 'confirmed' and (observed_at <= (last_observed or 0) or observed_at > deadline))):
+            observed_ids = []
+            for steam_id in (tracked_ids if tracked_ids is not None else entries):
+                row = entries.get(steam_id) or {}
+                rank, score = self._safe_int(row.get('rank')), self._safe_int(row.get('score'))
+                if not self._valid_owner_id(steam_id) or not rank or rank < 1 or score is None:
                     continue
-                try:
-                    after_score = int(entry['score'])
-                    after_rank = int(entry['rank'])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if after_rank < 1:
-                    continue
-                record = records.get(match_id)
-                start_row = self.db.execute(
-                    'SELECT rank,score,observed_at FROM match_ranking_snapshots '
-                    'WHERE match_id=? AND season=? AND steam_id=?',
-                    (match_id, int(season), steam_id)).fetchone()
-                if not record or not start_row or start_row[1] is None:
-                    continue
-                if record.get('outcome') in (None, 'unknown'):
-                    continue
-                match_started = float(record.get('replay_started_at') or record.get('live_discovered_at') or 0)
-                related = sorted(
-                    (other for other_id, other in records.items() if other_id != match_id
-                     and int(other.get('season') or 0) == int(season)
-                     and self._match_owner_id(other) == steam_id
-                     and (other.get('replay_started_at') or other.get('live_discovered_at'))),
-                    key=lambda other: other.get('replay_started_at') or other.get('live_discovered_at'))
-                earlier = [other for other in related if
-                           float(other.get('replay_started_at') or other.get('live_discovered_at')) < match_started
-                           and other.get('outcome') not in (None, 'unknown')]
-                # A delayed previous result can arrive during this game. Carry
-                # that already resolved score forward instead of counting it twice.
-                if earlier:
-                    previous = self.db.execute(
-                        'SELECT status,after_rank,after_score,observed_at,message FROM match_rating_changes WHERE match_id=?',
-                        (earlier[-1]['match_id'],)).fetchone()
-                    if previous and previous[0] == 'confirmed' and previous[2] is not None:
-                        if start_row[2] < (previous[3] or 0) <= started_at:
-                            before_rank, before_score = previous[1], previous[2]
-                    elif previous and previous[4] == 'Несколько матчей завершились до получения нового счёта Steam.':
-                        self._set_match_rating_change(
-                            match_id, season, steam_id, 'unavailable', before_rank=before_rank,
-                            before_score=before_score, started_at=started_at, deadline=deadline,
-                            calculation_version=2,
-                            message='Несколько матчей завершились до получения нового счёта Steam.')
-                        continue
-                later = [other for other in related if
-                         match_started < float(other.get('replay_started_at') or other.get('live_discovered_at')) <= observed_at]
-                resolved_at = observed_at
-                boundary = None
-                if later:
-                    next_start = self.db.execute(
-                        'SELECT rank,score,observed_at FROM match_ranking_snapshots WHERE match_id=? AND steam_id=?',
-                        (later[0]['match_id'], steam_id)).fetchone()
-                    next_end = (later[0].get('played_at_ns') or 0) / 1e9
-                    if (next_start and next_start[0] and next_start[1] is not None
-                            and started_at <= next_start[2] <= observed_at
-                            and (later[0].get('outcome') in (None, 'unknown') or next_start[2] < next_end)
-                            and next_start[1] != before_score):
-                        boundary = next_start
-                if boundary:
-                    after_rank, after_score, resolved_at = boundary
-                elif any(other.get('outcome') not in (None, 'unknown') and
-                         (other.get('played_at_ns') or 0) / 1e9 <= observed_at for other in later):
-                    # The recorded zero is an actual post-game observation.
-                    # Once another game ends, keep it instead of attributing
-                    # that newer game's score change to the earlier replay.
-                    if state == 'confirmed':
-                        continue
-                    self._set_match_rating_change(
-                        match_id, season, steam_id, 'unavailable', before_rank=before_rank,
-                        before_score=before_score, started_at=started_at, deadline=deadline,
-                        calculation_version=2,
-                        message='Несколько матчей завершились до получения нового счёта Steam.')
-                    continue
-                if state == 'confirmed' and after_score == before_score:
-                    continue
-                current = self.db.execute(
-                    'SELECT status FROM match_rating_changes WHERE match_id=?', (match_id,)
-                ).fetchone()
-                if not current or current[0] != state:
-                    continue
+                wins, losses = result_counters(row)
+                last_match = (row.get('details') or {}).get('last_match') if wins is not None else None
+                if type(last_match) is not int:
+                    last_match = None
+                cursor = self.db.execute(
+                    'INSERT OR IGNORE INTO ranking_snapshots '
+                    '(season,steam_id,observed_at,rank,score,total,wins,losses,last_match,global_verified) '
+                    'VALUES (?,?,?,?,?,?,?,?,?,?)',
+                    (int(season), steam_id, observed_at, rank, score, leaderboard.get('total'),
+                     wins, losses, last_match, int(bool(row.get('global_verified')))))
+                inserted += cursor.rowcount
+                if cursor.rowcount or next_match_id:
+                    observed_ids.append(steam_id)
+            self.db.commit()
+            for steam_id in observed_ids:
+                self._reconcile_match_ratings(int(season), steam_id, observed_at, next_match_id)
+        return inserted
+
+    def _repair_match_ratings(self, directory):
+        legacy = self.db.execute(
+            "SELECT DISTINCT season,steam_id FROM match_rating_changes WHERE calculation_version<? "
+            "AND (status IN ('confirmed','pending') OR (status='unavailable' AND before_score IS NOT NULL))",
+            (RATING_CALCULATION_VERSION,)).fetchall()
+        if not legacy:
+            return
+        # Dossiers kept counters for Steam observations even before history did.
+        dossier = directory / 'players.sqlite3'
+        if dossier.is_file():
+            try:
+                with closing(sqlite3.connect(dossier.resolve().as_uri() + '?mode=ro', uri=True)) as archive:
+                    for season, steam_id in legacy:
+                        rows = archive.execute(
+                            "SELECT season,steam_id,observed_at,rank,score,wins,losses FROM ratings "
+                            "WHERE season=? AND steam_id=? AND source='steam' AND rank>0 "
+                            "AND score IS NOT NULL AND wins>=0 AND losses>=0", (season, steam_id))
+                        self.db.executemany(
+                            'INSERT INTO ranking_snapshots (season,steam_id,observed_at,rank,score,wins,losses) '
+                            'VALUES (?,?,?,?,?,?,?) ON CONFLICT (season,steam_id,observed_at) DO UPDATE '
+                            'SET wins=excluded.wins,losses=excluded.losses '
+                            'WHERE ranking_snapshots.score=excluded.score AND ranking_snapshots.wins IS NULL', rows)
+                self.db.commit()
+            except sqlite3.Error:
+                self.db.rollback()
+                logging.exception('Unable to read archived Steam leaderboard observations')
+                return
+        for season, steam_id in legacy:
+            self._reconcile_match_ratings(season, steam_id, repair=True)
+
+    def _rating_baseline(self, record, season, steam_id, ended_at):
+        start = self.db.execute(
+            'SELECT rank,score,observed_at FROM match_ranking_snapshots '
+            'WHERE match_id=? AND season=? AND steam_id=?', (record['match_id'], season, steam_id)).fetchone()
+        if not start or start[1] is None or start[2] >= ended_at:
+            return None
+        match_start = record.get('replay_started_at') or record.get('live_discovered_at')
+        if not match_start or abs(start[2] - match_start) > 60:
+            return None
+        counter_row = self.db.execute(
+            'SELECT wins,losses FROM ranking_snapshots WHERE season=? AND steam_id=? AND score=? '
+            'AND observed_at BETWEEN ? AND ? AND wins IS NOT NULL AND losses IS NOT NULL '
+            'AND (last_match IS NULL OR last_match < ?) '
+            'ORDER BY ABS(observed_at-?), observed_at DESC LIMIT 1',
+            (season, steam_id, start[1], start[2] - 60, min(start[2] + 60, ended_at - .001),
+             match_start, start[2])).fetchone()
+        return (*start, *counter_row) if counter_row else None
+
+    def _reconcile_match_ratings(self, season, steam_id, since=0, next_match_id=None, repair=False):
+        if not self._valid_owner_id(steam_id):
+            return
+        changes = self.db.execute(
+            'SELECT match_id,status,before_rank,before_score,started_at,deadline,calculation_version '
+            'FROM match_rating_changes WHERE season=? AND steam_id=? AND before_score IS NOT NULL '
+            'ORDER BY started_at',
+            (season, steam_id)).fetchall()
+        if not repair and not next_match_id and not any(
+                row[1] in ('pending', 'unavailable') and row[5] >= since for row in changes):
+            return
+        records = [json.loads(raw) for raw, in self.db.execute('SELECT data FROM matches')]
+        games = sorted((r for r in records if r.get('season') == season
+                        and self._match_owner_id(r) == steam_id and _game_start(r)), key=_game_start)
+        positions = {r['match_id']: i for i, r in enumerate(games)}
+        next_position = positions.get(next_match_id, 0)
+        boundary_id = games[next_position - 1]['match_id'] if next_position else None
+        for match_id, status, before_rank, before_score, ended, deadline, version in changes:
+            legacy = repair and version < RATING_CALCULATION_VERSION
+            if not legacy and (status not in ('pending', 'unavailable')
+                               or (deadline < since and match_id != boundary_id)):
+                continue
+            position = positions.get(match_id)
+            resolved = None
+            if position is not None:
+                game = games[position]
+                baseline = self._rating_baseline(game, season, steam_id, ended)
+                following = games[position + 1] if position + 1 < len(games) else None
+                if baseline is not None:
+                    baseline = self._carry_forward_rating(games[position - 1], season, steam_id,
+                                                           baseline, ended) if position else baseline
+                    before_rank, before_score = baseline[:2]
+                    resolved = self._rating_result(game, following, season, steam_id, baseline, ended, deadline)
+            if resolved:
+                after_rank, after_score, observed_at, global_verified = resolved
                 self._set_match_rating_change(
-                    match_id, int(season), steam_id, 'confirmed',
-                    before_rank=before_rank, before_score=before_score,
-                    after_rank=after_rank, after_score=after_score,
-                    delta=after_score - before_score, started_at=started_at,
-                    deadline=deadline, observed_at=resolved_at,
-                    global_verified=bool(entry.get('global_verified')), calculation_version=2,
+                    match_id, season, steam_id, 'confirmed', before_rank=before_rank, before_score=before_score,
+                    after_rank=after_rank, after_score=after_score, delta=after_score - before_score,
+                    started_at=ended, deadline=deadline, observed_at=observed_at,
+                    global_verified=bool(global_verified), calculation_version=RATING_CALCULATION_VERSION,
                     message=f'{before_score} → {after_score}.')
-                confirmed += state != 'confirmed'
-            # A fresh correction for the same most recent game can replace its
-            # displayed difference, while retaining every original score in
-            # ranking_snapshots. Once another game starts, freeze that history.
-            for steam_id in tracked:
-                entry = entries.get(steam_id) or {}
-                score, rank = self._safe_int(entry.get('score')), self._safe_int(entry.get('rank'))
-                if score is None or rank is None or rank < 1:
-                    continue
-                previous = self.db.execute(
-                    "SELECT match_id,before_rank,before_score,after_score,started_at,deadline,observed_at,calculation_version "
-                    "FROM match_rating_changes WHERE season=? AND steam_id=? AND status='confirmed' "
-                    "ORDER BY started_at DESC LIMIT 1", (int(season), steam_id)).fetchone()
-                if not previous:
-                    continue
-                change_id, before_rank, before_score, old_after, started_at, deadline, last_observed, version = previous
-                record = records.get(change_id)
-                if (not record or version < 2 or before_score is None or
-                        score in (before_score, old_after) or observed_at <= (last_observed or 0) or
-                        observed_at > deadline):
-                    continue
-                start = float(record.get('replay_started_at') or record.get('live_discovered_at') or 0)
-                later = any(
-                    other_id != change_id and self._match_owner_id(other) == steam_id
-                    and start < float(other.get('replay_started_at') or other.get('live_discovered_at') or 0) <= observed_at
-                    for other_id, other in records.items())
-                if not later:
-                    self._set_match_rating_change(
-                        change_id, season, steam_id, 'confirmed', before_rank=before_rank, before_score=before_score,
-                        after_rank=rank, after_score=score, delta=score - before_score,
-                        started_at=started_at, deadline=deadline, observed_at=observed_at,
-                        global_verified=bool(entry.get('global_verified')), calculation_version=2,
-                        message=f'{before_score} → {score}.')
-        return confirmed
+            elif legacy:
+                self._set_match_rating_change(
+                    match_id, season, steam_id, 'pending' if deadline > time.time() else 'unavailable',
+                    before_rank=before_rank, before_score=before_score, started_at=ended, deadline=deadline,
+                    calculation_version=RATING_CALCULATION_VERSION, message=RATING_UNVERIFIED)
+
+    def _carry_forward_rating(self, previous_game, season, steam_id, baseline, ended):
+        previous = self.db.execute(
+            "SELECT c.after_rank,c.after_score,c.observed_at,s.wins,s.losses FROM match_rating_changes c "
+            "JOIN ranking_snapshots s ON s.season=c.season AND s.steam_id=c.steam_id AND s.observed_at=c.observed_at "
+            "WHERE c.match_id=? AND c.season=? AND c.steam_id=? AND c.status='confirmed' AND c.calculation_version=? "
+            'AND c.observed_at<?',
+            (previous_game['match_id'], season, steam_id, RATING_CALCULATION_VERSION, ended)).fetchone()
+        if previous and not counters_advance(previous[3:], baseline[3:]):
+            return previous
+        return baseline
+
+    def _rating_result(self, game, following, season, steam_id, baseline, ended, deadline):
+        owner = next((p for p in game.get('players', []) if p.get('steam_id') == steam_id), {})
+        if game.get('outcome') != 'winner' or not owner.get('side') or not game.get('winner_side'):
+            return None
+        match_start = game.get('replay_started_at') or game.get('live_discovered_at')
+        if ended <= match_start:
+            return None
+        # A live baseline from the next game brackets this one even if Steam
+        # missed the ten-minute polling window. Its result must never enter ours.
+        cutoff = deadline
+        if following:
+            next_ended = (following.get('played_at_ns') or 0) / 1e9
+            next_start = self.db.execute(
+                'SELECT observed_at FROM match_ranking_snapshots WHERE match_id=? AND season=? AND steam_id=?',
+                (following['match_id'], season, steam_id)).fetchone()
+            if next_start and following.get('live_discovered_at'):
+                cutoff = max(cutoff, next_start[0] + 60)
+            if following.get('outcome') not in (None, 'unknown'):
+                cutoff = min(cutoff, next_ended - .001)
+        won = owner['side'] == game['winner_side']
+        return self.db.execute(
+            'SELECT rank,score,observed_at,global_verified FROM ranking_snapshots '
+            'WHERE season=? AND steam_id=? AND observed_at BETWEEN ? AND ? AND wins=? AND losses=? '
+            'AND (last_match IS NULL OR last_match BETWEEN ? AND ?) '
+            'ORDER BY observed_at LIMIT 1',
+            (season, steam_id, ended, cutoff, baseline[3] + won, baseline[4] + (not won),
+             match_start - 5, ended + 120)).fetchone()
 
     def record_leaderboard_gap(self, season, steam_id, entry, checked_at=None):
         if not steam_id or not isinstance(entry, dict):
@@ -1051,7 +1075,7 @@ class History:
                         if set(ids) <= captured:
                             self.live_rating_pending.pop(match_id, None)
                     # Saving the next baseline may also resolve a previous game.
-                    self.record_ranking_snapshot(season, result, ids)
+                    self.record_ranking_snapshot(season, result, ids, next_match_id=match_id)
                     if current_record.get('outcome') not in (None, 'unknown'):
                         self._queue_finished_match_rating(match_id, current_record)
                     self.rating_status.update(last_checked=datetime.now(timezone.utc).isoformat(),
@@ -1076,7 +1100,7 @@ class History:
         for row in pending:
             match_id, season, owner_id, before_rank, before_score, started_at, deadline = row
             if time.time() >= deadline:
-                self._finish_rating_unavailable(row, 'Счёт Steam пока не изменился после матча.')
+                self._finish_rating_unavailable(row, RATING_UNVERIFIED)
                 continue
             if self._valid_owner_id(owner_id):
                 groups.setdefault(season, set()).add(owner_id)
@@ -1110,7 +1134,7 @@ class History:
                 self._set_match_rating_change(
                     match_id, season, owner_id, 'unavailable', before_rank=before_rank,
                     before_score=before_score, started_at=started_at, deadline=deadline,
-                    message=message)
+                    calculation_version=RATING_CALCULATION_VERSION, message=message)
 
     def configure(self, enabled, folders):
         if not isinstance(enabled, bool) or not isinstance(folders, list) or len(folders) > 12:

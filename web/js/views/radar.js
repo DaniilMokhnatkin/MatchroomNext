@@ -27,11 +27,15 @@ export function radarHeadline(state) {
   const radar = state.radar;
   const paused = isPaused(radar);
   const level = paused ? 'unknown' : radar.level || 'unknown';
-  const active = (radar.players || []).filter(p => p.steam_id !== ownerId(state) && p.evidence && p.evidence !== 'unknown');
+  const active = (radar.players || []).filter(p => p.steam_id !== ownerId(state) && p.evidence === level && level !== 'unknown');
   let title, hintText;
   if (radar.status === 'disabled') { title = t('radarDisabled'); hintText = t('radarDisabledHint'); }
   else if (radar.status === 'paused') { title = t('radarPaused'); hintText = t('radarPausedHint'); }
   else if (radar.status === 'checking' && level === 'unknown') { title = t('radarChecking'); hintText = t('radarCheckingHint'); }
+  else if (['partial', 'unavailable'].includes(radar.status) && level === 'unknown') {
+    title = t(radar.status === 'partial' ? 'radarPartial' : 'steamUnavailable');
+    hintText = t('radarDataMissing');
+  }
   else {
     title = t({ queue: 'radarQueue', recent: 'radarRecent', playing: 'radarPlaying', unknown: 'radarQuiet' }[level]);
     hintText = t({ queue: 'radarQueueHint', recent: 'radarRecentHint', playing: 'radarPlayingHint', unknown: 'radarQuietHint' }[level]);
@@ -142,6 +146,7 @@ export function radarView(state) {
         }),
         panel({
           title: t('currentTop'),
+          caption: radar.top_checked_at ? t('checkedAt', { time: clock(radar.top_checked_at) }) : null,
           children: (radar.top || []).length ? h('ol', { class: 'top-list' }, radar.top.map(row => {
             const player = { ...byId.get(row.steam_id), ...row };
             return h('li', { class: 'top-row', key: row.steam_id },

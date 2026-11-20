@@ -13,7 +13,7 @@ import time
 import webbrowser
 from urllib.request import Request, urlopen
 
-APP_VERSION = 'next-0.14.0'
+APP_VERSION = 'next-0.14.1'
 AUTOSTART_NAME = 'FortsMatchroomNext'
 
 
@@ -144,6 +144,7 @@ def run(files=(), my_id=None, data_dir=None, no_browser=False, no_tray=False,
     radar = RankedRadar(directory, owner_getter=lambda: history.owner_steam_id)
     from lobby_service import LobbyService
     lobbies = LobbyService(directory)
+    radar.lobby_snapshot = lobbies.snapshot
     icon = None
     server = None
     window = None

@@ -33,7 +33,7 @@ function seasonHero(state, ctx, scope, matches, stats) {
   if (isActive) {
     const live = ownerRating(state);
     rank = live.rank; score = live.score;
-    rankNote = t('rankNow');
+    rankNote = t(live.fresh ? 'rankNow' : 'rankCached');
   } else if (matches.length) {
     const latest = matches[0];
     const past = historicalRating(latest, pair(latest, own)[0]);

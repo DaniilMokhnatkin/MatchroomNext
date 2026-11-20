@@ -122,6 +122,11 @@ def make_server(initial: list[dict], default_my_id: str | None = None, history=N
                     self.wfile.write(chunk)
 
         def state(self, since=None):
+            lobby_state = lobbies.snapshot() if lobbies else None
+            if history and lobby_state and lobby_state.get('game_running') and lobby_state.get('fresh'):
+                sync_owner = getattr(history, 'sync_steam_owner', None)
+                if sync_owner:
+                    sync_owner(lobby_state.get('self_id'))
             value = history.snapshot(since) if history else {'matches': initial}
             if not history:
                 from ranking_seasons import current_season, season_end_date
@@ -140,8 +145,8 @@ def make_server(initial: list[dict], default_my_id: str | None = None, history=N
             value['steam_throttle'] = throttle_state()
             if radar:
                 value['ranked_radar'] = radar.snapshot(history.owner_steam_id if history else '')
-            if lobbies:
-                value['lobbies'] = lobbies.snapshot()
+            if lobby_state is not None:
+                value['lobbies'] = lobby_state
             if notifier:
                 value['notifications'] = notifier.snapshot()
             if live:
