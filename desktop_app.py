@@ -13,7 +13,7 @@ import time
 import webbrowser
 from urllib.request import Request, urlopen
 
-APP_VERSION = 'next-0.14.1'
+APP_VERSION = 'next-0.14.2'
 AUTOSTART_NAME = 'FortsMatchroomNext'
 
 

@@ -267,7 +267,8 @@ class DemoRadar:
                          'rank': index + 1 + (index > 7), 'score': 5230 - index * 21, 'evidence': 'unknown'})
         return {'status': 'ok' if self.enabled else 'disabled', 'enabled': self.enabled, 'notify': self.notify,
                 'season': current_season(), 'checked_at': self.checked_at, 'level': 'recent' if self.enabled else 'unknown',
-                'players': rows, 'top': sorted(rows, key=lambda p: p['rank'])[:20],
+                'players': rows, 'top': sorted((p for p in rows if p['rank'] <= 20),
+                                               key=lambda p: p['rank'])[:20] if self.enabled else [],
                 'events': [{'steam_id': ENEMY, 'delta': 26, 'before_score': 4910, 'score': 4936,
                             'detected_at': self.checked_at - 180},
                            {'steam_id': OTHER, 'delta': -18, 'before_score': 3159, 'score': 3141,

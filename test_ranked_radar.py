@@ -43,6 +43,28 @@ class RadarTests(unittest.TestCase):
         self.assertEqual(failed['attempted_at'], 1030)
         self.assertEqual(failed['checked_at'], 1000)
 
+    def test_current_top_counts_historical_tiers_and_excludes_players_who_dropped_out(self):
+        fpl = '76561198000000002'
+        self.radar.roster[fpl] = {'name': 'FPL player', 'fpl': [{'kind': 'medal'}]}
+        self.sample(1000, 4320, 41, 15)
+        rows = {
+            PLAYER: {'rank': 91, 'score': 4271, 'details': {'wins': 41, 'losses': 17}},
+            fpl: {'rank': 4, 'score': 4500, 'details': {'wins': 45, 'losses': 12}},
+        }
+        self.radar.ingest_sample({
+            'status': 'ok', 'season': self.radar.season, 'leaderboard_status': 'ok', 'top_status': 'ok',
+            'players': rows, 'top': [dict(rows[fpl], steam_id=fpl)], 'presence': {},
+        }, now=1030)
+        radar = self.radar.snapshot(now=1030)
+        roster = {p['steam_id']: p for p in radar['players']}
+        self.assertEqual(roster[PLAYER]['tier'], 'watched')
+        self.assertFalse(roster[PLAYER]['current_top'])
+        self.assertEqual(roster[fpl]['tier'], 'fpl')
+        self.assertTrue(roster[fpl]['current_top'])
+        self.assertEqual(next(t['count'] for t in radar['tiers'] if t['id'] == 'current'), 1)
+        self.assertEqual(next(t['count'] for t in self.radar.snapshot(now=1151)['tiers']
+                              if t['id'] == 'current'), 0)
+
     def test_fresh_public_lobby_confirms_queue_without_steam_friends(self):
         lobby = {'owner_id': PLAYER, 'ranked': True, 'in_progress': False,
                  'players': 1, 'max_players': 2, 'season': self.radar.season, 'password': False}

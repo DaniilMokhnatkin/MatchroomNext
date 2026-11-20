@@ -19,10 +19,10 @@ POLL_SECONDS = 30
 PRESENCE_SECONDS = 25  # One public lookup per cycle; native rank and presence have their own poll.
 FRESH_SECONDS = 120
 RECENT_SECONDS = 600
-TIER_ORDER = {'fpl': 0, 'top20': 1, 'top80': 2, 'current': 3}
+TIER_ORDER = {'fpl': 0, 'top20': 1, 'top80': 2, 'current': 3, 'watched': 4}
 
 
-def danger_tier(player):
+def danger_tier(player, current_top=False):
     """One primary tier per account; keep every original qualification."""
     if player.get('fpl'):
         return 'fpl'
@@ -32,7 +32,7 @@ def danger_tier(player):
         return 'top20'
     if any(21 <= rank <= 80 for rank in ranks):
         return 'top80'
-    return 'current'
+    return 'current' if current_top else 'watched'
 
 
 def notification_eligible(player):
@@ -263,6 +263,7 @@ class RankedRadar:
         rows = []
         for sid in ids:
             seed, rating = self.roster.get(sid, {}), current.get(sid, {})
+            current_top = sid in top_ids
             public, friend = self._public.get(sid, {}), self._friends.get(sid, {})
             public_fresh = 0 <= now - public.get('checked_at', 0) <= FRESH_SECONDS
             friend_fresh = 0 <= now - friend.get('checked_at', 0) <= FRESH_SECONDS
@@ -274,10 +275,11 @@ class RankedRadar:
             evidence = 'queue' if queue else 'recent' if recent else 'playing' if playing else 'unknown'
             rating_fresh = 0 <= now - rating.get('rating_checked_at', 0) <= FRESH_SECONDS
             rows.append({'steam_id': sid, 'name': public.get('name') or rating.get('name') or seed.get('name') or sid,
-                         'seasons': seed.get('seasons', []), 'fpl': seed.get('fpl', []), 'tier': danger_tier(seed),
+                         'seasons': seed.get('seasons', []), 'fpl': seed.get('fpl', []),
+                         'tier': danger_tier(seed, current_top),
                          'rank': rating.get('rank') if rating_fresh else None,
                          'score': rating.get('score') if rating_fresh else None,
-                         'rating_checked_at': rating.get('rating_checked_at'), 'current_top': sid in top_ids, 'in_forts': playing,
+                         'rating_checked_at': rating.get('rating_checked_at'), 'current_top': current_top, 'in_forts': playing,
                          'evidence': evidence, 'recent_change': recent})
         order = {'queue': 0, 'recent': 1, 'playing': 2, 'unknown': 3}
         return sorted(rows, key=lambda row: (TIER_ORDER[row['tier']], order[row['evidence']],
@@ -339,6 +341,8 @@ class RankedRadar:
             tiers = [{'id': tier, 'count': sum(p['tier'] == tier for p in players),
                       'active_count': sum(p['tier'] == tier for p in alerts) if level != 'unknown' else 0}
                      for tier in TIER_ORDER]
+            next(t for t in tiers if t['id'] == 'current').update(
+                count=len(top), active_count=sum(p['current_top'] for p in alerts))
             events = []
             for row in self.db.execute('''SELECT id,steam_id,before_score,score,before_rank,rank,detected_at,since
                                           FROM events WHERE season=? AND verified=1

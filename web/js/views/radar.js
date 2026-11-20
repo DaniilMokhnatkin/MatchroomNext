@@ -15,7 +15,13 @@ const clock = value => value ? time(new Date(value * 1000)) : '—';
 function isPaused(radar) { return ['paused', 'disabled'].includes(radar.status); }
 
 export function tierText(tier) {
-  return t({ fpl: 'tierFpl', top20: 'tierTop20', top80: 'tierTop80', current: 'tierCurrent' }[tier] || 'tierCurrent');
+  return t({ fpl: 'tierFpl', top20: 'tierTop20', top80: 'tierTop80', current: 'tierCurrent' }[tier] || 'tierWatched');
+}
+
+export function radarTopPlayers(radar) {
+  if (isPaused(radar)) return [];
+  const roster = new Map((radar.players || []).map(player => [player.steam_id, player]));
+  return (radar.top || []).map(row => ({ ...roster.get(row.steam_id), ...row }));
 }
 
 function evidenceText(evidence) {
@@ -90,7 +96,7 @@ function rosterTable(state, players, paused) {
         const evidence = paused ? 'unknown' : player.evidence || 'unknown';
         return h('tr', { key: player.steam_id, 'data-evidence': evidence },
           h('td', null, h('span', { class: 'cell-player' }, playerLink(state, player), player.steam_id === own ? chip(t('roleYou'), { tone: 'accent' }) : null)),
-          h('td', null, h('span', { class: 'muted' }, tierText(player.tier || 'current'))),
+          h('td', null, h('span', { class: 'muted' }, tierText(player.tier))),
           h('td', { class: 'num-col num' }, player.rank ? '№ ' + number(player.rank) : '—'),
           h('td', { class: 'num-col num muted' }, player.score !== null && player.score !== undefined ? number(player.score) : '—'),
           h('td', null, evidence === 'unknown' ? h('span', { class: 'dim' }, '—') : chip(evidenceText(evidence), { tone: EVIDENCE_TONE[evidence], dot: true })));
@@ -107,13 +113,17 @@ export function radarView(state) {
   const ui = state.radarUi;
   const paused = isPaused(radar);
   const players = radar.players || [];
+  const topPlayers = radarTopPlayers(radar);
+  const groups = new Map(TIERS.map(tier => [
+    tier, tier === 'current' ? topPlayers : tier ? players.filter(p => p.tier === tier) : players,
+  ]));
   const query = ui.query.trim().toLowerCase();
-  const filtered = players
-    .filter(p => (!ui.tier || p.tier === ui.tier) && (!query || (p.name + ' ' + p.steam_id).toLowerCase().includes(query)))
-    .sort((a, b) => (EVIDENCE_ORDER[a.evidence] ?? 3) - (EVIDENCE_ORDER[b.evidence] ?? 3) || (a.rank || 99999) - (b.rank || 99999));
-  const tiers = TIERS
-    .map(tier => ({ id: tier, label: tier ? tierText(tier) : t('allPlayers'), count: tier ? players.filter(p => p.tier === tier).length : players.length }))
-    .filter(item => item.id !== 'current' || item.count);
+  const filtered = (groups.get(ui.tier) || players)
+    .filter(p => !query || (p.name + ' ' + p.steam_id).toLowerCase().includes(query));
+  if (ui.tier !== 'current') {
+    filtered.sort((a, b) => (EVIDENCE_ORDER[a.evidence] ?? 3) - (EVIDENCE_ORDER[b.evidence] ?? 3) || (a.rank || 99999) - (b.rank || 99999));
+  }
+  const tiers = TIERS.map(tier => ({ id: tier, label: tier ? tierText(tier) : t('allPlayers'), count: groups.get(tier).length }));
   const byId = new Map(players.map(p => [p.steam_id, p]));
 
   return h('div', { class: 'radar' },
@@ -132,7 +142,9 @@ export function radarView(state) {
         actions: searchField({ value: ui.query, placeholder: t('findPlayer'), onInput: value => store.merge('radarUi', { query: value, limit: 60 }) }),
         children: [
           segmented({ items: tiers, value: ui.tier, label: t('tier'), size: 'sm', onChange: tier => store.merge('radarUi', { tier, limit: 60 }) }),
-          rosterTable(state, filtered, paused),
+          ui.tier === 'current' && !topPlayers.length
+            ? emptyState({ icon: 'radar', title: t('currentTop'), text: t('radarNoTop') })
+            : rosterTable(state, filtered, paused),
         ],
       }),
       h('div', { class: 'radar-side' },
@@ -147,12 +159,11 @@ export function radarView(state) {
         panel({
           title: t('currentTop'),
           caption: radar.top_checked_at ? t('checkedAt', { time: clock(radar.top_checked_at) }) : null,
-          children: (radar.top || []).length ? h('ol', { class: 'top-list' }, radar.top.map(row => {
-            const player = { ...byId.get(row.steam_id), ...row };
-            return h('li', { class: 'top-row', key: row.steam_id },
+          children: topPlayers.length ? h('ol', { class: 'top-list' }, topPlayers.map(player =>
+            h('li', { class: 'top-row', key: player.steam_id },
               h('span', { class: 'num top-rank' }, player.rank || '—'),
               h('span', { class: 'ellipsis' }, playerLink(state, player)),
-              h('span', { class: 'num muted' }, player.score !== null && player.score !== undefined ? number(player.score) : '—'));
-          })) : h('p', { class: 'panel-empty' }, t('radarNoTop')),
+              h('span', { class: 'num muted' }, player.score !== null && player.score !== undefined ? number(player.score) : '—'))))
+            : h('p', { class: 'panel-empty' }, t('radarNoTop')),
         }))));
 }
