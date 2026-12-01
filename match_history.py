@@ -1402,6 +1402,7 @@ class History:
 
         def collect_ratings():
             from game_process import forts_running
+            from ranking_seasons import refresh_steam_season
             last_regular_check = 0
             while not self.stop_event.is_set():
                 self.rating_wake.wait(RATING_CONFIRMATION_INTERVAL_SECONDS)
@@ -1413,12 +1414,14 @@ class History:
                         self.rating_status.update(status='paused', message='Forts закрыта. Проверка рейтинга приостановлена.')
                     last_regular_check = 0
                     continue
+                refresh_steam_season()
                 self._capture_live_match_ratings()
                 self._capture_finished_match_ratings()
                 if not self.stop_event.is_set() and time.monotonic() - last_regular_check >= 60:
                     self._capture_ratings()
                     last_regular_check = time.monotonic()
         self.rating_thread = threading.Thread(target=collect_ratings, name='rating-history', daemon=True)
+        self.rating_wake.set()
         self.rating_thread.start()
 
     def close(self):

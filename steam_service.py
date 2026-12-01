@@ -171,6 +171,8 @@ class NativeService:
 
     @staticmethod
     def _group(op: str) -> str:
+        if op == 'season':
+            return 'season'
         return 'rating' if op == 'lookup' else 'background'
 
     # -- process management -------------------------------------------------
@@ -258,7 +260,8 @@ class NativeService:
                         result = reply['result']
                         break
                 self.last_call = time.monotonic()
-                if result.get('status') in ('unavailable', 'error'):
+                if (result.get('status') in ('unavailable', 'error')
+                        and result.get('reason') != 'leaderboard_missing'):
                     self._failed(group)
                 else:
                     self.failures[group] = 0
@@ -273,7 +276,7 @@ class NativeService:
         failures = self.failures[group] = self.failures.get(group, 0) + 1
         if failures >= NATIVE_FAILURES_BEFORE_PAUSE:
             step = 2 ** min(failures - NATIVE_FAILURES_BEFORE_PAUSE, 16)
-            if group == 'rating':
+            if group != 'background':
                 pause = min(RATING_MAX_PAUSE_SECONDS, RATING_PAUSE_SECONDS * step)
             else:
                 pause = NATIVE_PAUSE_SECONDS * min(8, step)

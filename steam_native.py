@@ -123,6 +123,8 @@ def serve():
                 result = activity()
             elif op == 'radar':
                 result = radar(int(args[0]), args[1:])
+            elif op == 'season':
+                result = lookup(int(args[0]), [], season_probe=True)
             elif op == 'lookup':
                 season, ids, leader_id = int(args[0]), args[1], args[2] if len(args) > 2 else None
                 if not 1 <= season <= 999 or not 1 <= len(ids) <= 64 or any(not s.isdigit() or len(s) != 17 for s in ids):
@@ -470,7 +472,16 @@ def lookup_names(fn, run, ids):
         return {}
 
 
-def lookup(season, ids, leader_id=None):
+def find_active_board(expected, find):
+    """Use the preceding board only after Steam reports that the expected board is absent."""
+    if find(expected):
+        return expected
+    if expected > 1 and find(expected - 1):
+        return expected - 1
+    return None
+
+
+def lookup(season, ids, leader_id=None, *, season_probe=False):
     from game_process import forts_running
     if not forts_running(refresh=True):
         return {'status': 'paused', 'game_running': False, 'players': {},
@@ -490,10 +501,10 @@ def lookup(season, ids, leader_id=None):
         if not stats or not utils:
             raise RuntimeError('Не удалось получить интерфейсы Steamworks.')
         run = fn('RunCallbacks', None)
-        names = lookup_names(fn, run, ids) if len(ids) <= 2 else {}
+        names = lookup_names(fn, run, ids) if 0 < len(ids) <= 2 else {}
         completed = fn('ISteamUtils_IsAPICallCompleted', C.c_bool, C.c_void_p, C.c_uint64, C.POINTER(C.c_bool))
         get = fn('ISteamUtils_GetAPICallResult', C.c_bool, C.c_void_p, C.c_uint64, C.c_void_p, C.c_int, C.c_int, C.POINTER(C.c_bool))
-        deadline = time.monotonic() + 16
+        deadline = time.monotonic() + (8 if season_probe else 16)
         def wait(handle, cls, callback):
             if not handle:
                 raise RuntimeError('Steam отклонил запрос рейтинга.')
@@ -507,14 +518,22 @@ def lookup(season, ids, leader_id=None):
                     return out
                 time.sleep(.05)
             raise RuntimeError('Steam не ответил вовремя. Попробуйте обновить данные.')
-        handle = fn('ISteamUserStats_FindLeaderboard', C.c_uint64, C.c_void_p, C.c_char_p)(stats, f's{season:02d}_Multiplayer1'.encode())
-        found = wait(handle, Found, 1104)
-        if not found.found:
-            return {'status': 'unavailable', 'message': f'Таблица 1v1 сезона {season} не найдена.', 'players': {}, 'names': names}
+        find = fn('ISteamUserStats_FindLeaderboard', C.c_uint64, C.c_void_p, C.c_char_p)
+
+        def find_board(number):
+            found = wait(find(stats, f's{number:02d}_Multiplayer1'.encode()), Found, 1104)
+            return found.board if found.found else 0
+
+        if season_probe:
+            return {'status': 'ok', 'season': find_active_board(season, find_board)}
+        board = find_board(season)
+        if not board:
+            return {'status': 'unavailable', 'reason': 'leaderboard_missing',
+                    'message': f'Таблица 1v1 сезона {season} не найдена.', 'players': {}, 'names': names}
         array = (C.c_uint64 * len(ids))(*(int(s) for s in ids))
-        handle = fn('ISteamUserStats_DownloadLeaderboardEntriesForUsers', C.c_uint64, C.c_void_p, C.c_uint64, C.POINTER(C.c_uint64), C.c_int)(stats, found.board, array, len(ids))
+        handle = fn('ISteamUserStats_DownloadLeaderboardEntriesForUsers', C.c_uint64, C.c_void_p, C.c_uint64, C.POINTER(C.c_uint64), C.c_int)(stats, board, array, len(ids))
         downloaded = wait(handle, Downloaded, 1105)
-        if downloaded.board != found.board:
+        if downloaded.board != board:
             raise RuntimeError('Steam returned a different leaderboard.')
         get_entry = fn('ISteamUserStats_GetDownloadedLeaderboardEntry', C.c_bool, C.c_void_p, C.c_uint64, C.c_int, C.POINTER(Entry), C.POINTER(C.c_int), C.c_int)
         players = {}
@@ -539,9 +558,9 @@ def lookup(season, ids, leader_id=None):
                 rank = user_entry['rank']
                 handle = fn('ISteamUserStats_DownloadLeaderboardEntries', C.c_uint64,
                             C.c_void_p, C.c_uint64, C.c_int, C.c_int, C.c_int)(
-                                stats, found.board, 0, max(1, rank - 32), rank + 32)
+                                stats, board, 0, max(1, rank - 32), rank + 32)
                 page = wait(handle, Downloaded, 1105)
-                if page.board != found.board:
+                if page.board != board:
                     raise RuntimeError('Steam returned a different leaderboard.')
                 for index in range(page.count):
                     entry = Entry()
@@ -565,9 +584,9 @@ def lookup(season, ids, leader_id=None):
                 try:
                     around = fn('ISteamUserStats_DownloadLeaderboardEntries', C.c_uint64,
                                 C.c_void_p, C.c_uint64, C.c_int, C.c_int, C.c_int)(
-                                    stats, found.board, 1, -1, 0)
+                                    stats, board, 1, -1, 0)
                     neighborhood = wait(around, Downloaded, 1105)
-                    if neighborhood.board != found.board:
+                    if neighborhood.board != board:
                         raise RuntimeError('Steam returned a different leaderboard.')
                     rows = []
                     for i in range(neighborhood.count):
@@ -592,9 +611,9 @@ def lookup(season, ids, leader_id=None):
         for sid, name in names.items():
             if sid in players:
                 players[sid]['name'] = name
-        count = fn('ISteamUserStats_GetLeaderboardEntryCount', C.c_int, C.c_void_p, C.c_uint64)(stats, found.board)
+        count = fn('ISteamUserStats_GetLeaderboardEntryCount', C.c_int, C.c_void_p, C.c_uint64)(stats, board)
         return {'status': 'ok', 'season': season, 'mode': '1v1', 'total': count,
-                'board_id': str(found.board), 'players': players, 'names': names}
+                'board_id': str(board), 'players': players, 'names': names}
     finally:
         _shutdown(fn)
 
