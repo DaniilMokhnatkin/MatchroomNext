@@ -18,6 +18,31 @@ FORTS_APP_ID = '410900'
 LAST_LOBBY_TTL = 6 * 3600
 
 
+HIDDEN_NAMES = ('', 'player', 'игрок', '[unknown]')
+# How often the lobby list is read while Forts runs. Waiting ranked rooms live
+# for seconds, and every host seen teaches Next a player token.
+LOBBY_POLL_SECONDS = 6
+
+
+def ranked_queue(state):
+    """Hosts of open ranked lobbies: who is searching for a ranked match right now."""
+    if not state or not state.get('fresh') or state.get('game_running') is False:
+        return None
+    players = []
+    for row in state.get('lobbies') or []:
+        if row.get('ranked') is not True or row.get('in_progress') is not False or row.get('own'):
+            continue
+        owner = str(row.get('owner_id') or '')
+        seated = row.get('players')
+        if len(owner) != 17 or not owner.isdigit() or (seated is not None and seated != 1):
+            continue
+        name = (row.get('host') or '').strip()
+        players.append({'steam_id': owner, 'name': None if name.casefold() in HIDDEN_NAMES else name,
+                        'score': row.get('rank_score'), 'map': row.get('map') or None})
+    players.sort(key=lambda player: -(player['score'] or 0))
+    return {'count': len(players), 'players': players[:40], 'checked_at': state.get('checked_at')}
+
+
 class LobbyService:
     def __init__(self, directory, transport=None):
         self.directory = Path(directory)
@@ -254,7 +279,7 @@ class LobbyService:
                             if self.stop.is_set():
                                 break
                             self._publish(self._request(command or 'read'))
-                        due = time.monotonic() + 15
+                        due = time.monotonic() + LOBBY_POLL_SECONDS
                 except Exception as exc:
                     logging.exception('Lobby monitoring failed')
                     with self.lock:

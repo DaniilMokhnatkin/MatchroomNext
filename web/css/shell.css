@@ -48,6 +48,12 @@
 .live-chip .num { color: var(--fg-1); font-size: var(--text-sm); font-weight: 600; }
 .live-chip.is-unknown .status-dot { background: var(--fg-4); box-shadow: none; }
 .live-chip.is-unknown .num { color: var(--fg-3); }
+.queue-menu summary.live-chip { width: auto; height: 30px; display: inline-flex; place-items: initial; cursor: pointer; color: var(--fg-3); }
+.queue-menu summary.live-chip:hover, .queue-menu[open] summary.live-chip { background: var(--bg-3); color: var(--fg-2); }
+.queue-pop { width: 300px; max-height: min(420px, 70vh); overflow-y: auto; padding: var(--sp-2); }
+.queue-player { justify-content: space-between; text-decoration: none; }
+.queue-player .menu-item-text { display: grid; min-width: 0; }
+.queue-empty { margin: 0; padding: var(--sp-2); font-size: var(--text-sm); }
 
 .palette-trigger {
   display: inline-flex; align-items: center; gap: var(--sp-2); height: 32px; padding: 0 6px 0 var(--sp-3);

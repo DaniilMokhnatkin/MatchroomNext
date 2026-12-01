@@ -173,8 +173,10 @@ export function lobbiesView(state) {
   const counts = tabCounts(rows);
   const filtered = filterLobbies(rows, { ...ui, favorites: lobbies.favorites });
   const own = rows.find(row => row.own);
+  const noVanillaPlus = ui.tab === 'vanillaPlus' && !ui.query.trim() && !ui.noPassword && !ui.favoritesOnly;
   const tabs = [
     { id: 'recruiting', label: t('tabRecruiting'), count: counts.recruiting },
+    { id: 'vanillaPlus', label: t('tabVanillaPlus'), count: counts.vanillaPlus },
     { id: 'watching', label: t('tabWatching'), count: counts.watching },
     { id: 'all', label: t('tabAll'), count: counts.all },
     { id: 'ranked', label: t('tabRanked'), count: counts.ranked },
@@ -225,6 +227,7 @@ export function lobbiesView(state) {
       h('span', { class: 'caps' }, t('players')), h('span', { class: 'caps' }, t('activity')), h('span')),
     h('div', { class: 'lobby-list' },
       filtered.length ? filtered.map(row => lobbyRow(state, row))
-        : emptyState({ icon: 'lobbies', title: t('noLobbies'), text: t(ui.favoritesOnly ? 'lobbyFavoritesEmpty' : 'noLobbiesHint') })));
+        : emptyState({ icon: 'lobbies', title: t(noVanillaPlus ? 'noVanillaPlusLobbies' : 'noLobbies'),
+          text: t(noVanillaPlus ? 'noVanillaPlusLobbiesHint' : ui.favoritesOnly ? 'lobbyFavoritesEmpty' : 'noLobbiesHint') })));
 }
 

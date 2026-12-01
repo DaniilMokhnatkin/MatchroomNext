@@ -23,12 +23,28 @@ import re
 import struct
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 TOKEN = re.compile(r'^[0-9a-f]{16}$')
 STEAM_ID = re.compile(r'^[0-9]{17}$')
 ACTIVE = ('queue', 'select', 'loading', 'playing')
+
+
+def utc_timestamp(row, keys):
+    """First parseable ISO time among keys; a time without a zone is UTC."""
+    for key in keys:
+        value = (row or {}).get(key)
+        if not isinstance(value, str) or not value:
+            continue
+        try:
+            stamp = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except ValueError:
+            continue
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return stamp.timestamp()
+    return None
 
 
 def known_name(value):
@@ -54,6 +70,8 @@ PATTERNS = [
     ('commander_select', re.compile(r'^(?:Multiplayer\(CommanderSelect|AddMapControls dir mods, filter commander-)')),
     ('loading', re.compile(r'^All ranked players ready, starting game')),
     ('launch', re.compile(r'^[0-9.]+: LaunchGame,')),
+    ('team_score', re.compile(r'^(?:[0-9.]+: )?Team ([12]): score (-?[0-9]+)\s*$')),
+    ('upload', re.compile(r'^(?:[0-9.]+: )?UploadLeaderboardScore (-?[0-9]+) \((-?[0-9]+)\), ([0-9]+) won, ([0-9]+) lost')),
     ('slot', re.compile(r'^client slot [0-9]+ id [0-9]+: (.*), team ([0-9]+), \w+ \(local\)')),
     ('winner', re.compile(r'^Actual winner ([0-9]+)')),
     ('commander', re.compile(r'^Team([12]) commander:\s*(commander-[a-z0-9-]+)')),
@@ -68,7 +86,8 @@ def fresh_match(ranked=False, now=0.0):
     return {'phase': 'queue' if ranked else 'idle', 'ranked': ranked, 'hosting': None,
             'lobby_id': None, 'map': None, 'phase_at': now, 'joined_at': None,
             'started_at': None, 'my_side': None, 'winner_side': None, 'commanders': {},
-            'replay': None, 'peers': [], 'roster': [], 'loading_ping_ms': {}}
+            'replay': None, 'peers': [], 'roster': [], 'loading_ping_ms': {},
+            'matched_at': None, 'opponent_score': None}
 
 
 class LogParser:
@@ -79,11 +98,18 @@ class LogParser:
         self.self_name = None
         self.match = fresh_match()
         self.last_finished = None
+        # Scores the game itself sent to the Steam leaderboard, oldest first.
+        self.uploads = []
+        # Set by LogFollower while it reads lines written before Next caught up with the log.
+        self.backlog = False
 
     def _phase(self, phase, now):
         if self.match['phase'] != phase:
             self.match['phase'] = phase
             self.match['phase_at'] = now
+            if phase == 'select' and self.match.get('matched_at') is None:
+                # phase_at moves on with every phase; this stays at the moment we were matched.
+                self.match['matched_at'] = now
 
     def feed(self, line, now):
         line = line.strip()
@@ -149,6 +175,13 @@ class LogParser:
         elif kind == 'launch':
             m['started_at'] = now
             self._phase('playing', now)
+        elif kind == 'team_score':
+            # LaunchGame prints our own team with its Steam ID and the other one with its score.
+            m['opponent_score'] = int(found[2])
+        elif kind == 'upload':
+            self.uploads = self.uploads[-49:] + [{
+                'score': int(found[1]), 'extra': int(found[2]), 'wins': int(found[3]),
+                'losses': int(found[4]), 'at': now, 'match': m, 'live': not self.backlog}]
         elif kind == 'slot':
             team = int(found[2])
             m['my_side'] = team % 100 if team > 0 else None
@@ -190,10 +223,12 @@ class LogFollower:
         self.identity = None
         self.offset = 0
         self.pending = b''
+        self.caught_up = False
         self.parser = parser_factory()
 
     def reset(self, path=None):
         self.path, self.identity, self.offset, self.pending = path, None, 0, b''
+        self.caught_up = False
         self.parser = self.parser_factory()
 
     def poll(self, path, now=None):
@@ -210,11 +245,16 @@ class LogFollower:
             self.reset(path)
         self.identity = identity
         if stat.st_size <= self.offset:
+            self.caught_up = True
             return False
+        # Lines already in the file when Next opened it carry the read time, not
+        # the time they were written; consumers must not treat them as fresh.
+        backlog = not self.caught_up
         with path.open('rb') as stream:
             stream.seek(self.offset)
             data = stream.read(self.chunk)
         self.offset += len(data)
+        self.caught_up = self.offset >= stat.st_size
         data = self.pending + data
         if self.offset == len(data) and data.startswith(b'\xff\xfe'):
             data = data[2:]
@@ -224,8 +264,10 @@ class LogFollower:
         lines = text.split('\n')
         tail = lines.pop()
         self.pending = tail.encode('utf-16-le') + self.pending
+        self.parser.backlog = backlog
         for line in lines:
             self.parser.feed(line, now)
+        self.parser.backlog = False
         return bool(lines)
 
 
@@ -469,6 +511,7 @@ class LiveMatchService:
         match = parser.match
         self_id = parser.self_id or (getattr(self.history, 'owner_steam_id', '') if self.history else '') or ''
         self._capture_finished(parser, path, self_id)
+        self._forward_uploads(parser, self_id)
         rows = self._rows()
         self._observe(rows, now)
         with self.lock:
@@ -484,6 +527,16 @@ class LiveMatchService:
                     if found.get('steam_id') == old.get('steam_id') and not found.get('name') and old.get('name'):
                         found['name'] = old['name']
                     self.opponent = dict(found, found_at=old.get('found_at') or now)
+                if (not self.opponent or not self.opponent.get('steam_id')) and match['phase'] in ('loading', 'playing'):
+                    other = self._opponent_from_live_replay(match, self_id)
+                    if other:
+                        old = self.opponent or {}
+                        if old.get('token'):
+                            self.book.learn(old['token'], other['steam_id'])
+                        self.opponent = dict(old, steam_id=other['steam_id'],
+                                             name=known_name(other.get('name')) or old.get('name'),
+                                             source='replay', confidence='confirmed',
+                                             found_at=old.get('found_at') or now)
                 if ((not self.opponent or not self.opponent.get('steam_id')) and match['phase'] != 'queue'
                         and self._tools() and self_id and self.live_probe is None and now >= self.live_probe_at):
                     self.live_probe, self.live_probe_at = match, now + 5
@@ -573,6 +626,43 @@ class LiveMatchService:
             except OSError:
                 logging.exception('Could not save the last match result')
 
+    def _opponent_from_live_replay(self, match, self_id):
+        """The replay Forts starts writing at launch already lists both Steam IDs."""
+        latest = getattr(self.history, 'live_record', None)
+        if not latest or not STEAM_ID.fullmatch(self_id or ''):
+            return None
+        try:
+            record = latest()
+        except Exception:
+            logging.exception('Could not read the replay being recorded')
+            return None
+        if not record:
+            return None
+        since = match.get('matched_at') or match.get('phase_at') or 0
+        if float(record.get('live_discovered_at') or 0) < since - 30:
+            return None
+        players = [p for p in record.get('players', [])
+                   if STEAM_ID.fullmatch(str(p.get('steam_id') or '')) and p.get('role') != 'observer']
+        own = next((p for p in players if p['steam_id'] == self_id), None)
+        others = [p for p in players if own and p['steam_id'] != self_id
+                  and p.get('side') and p.get('side') != own.get('side')]
+        return others[0] if len(others) == 1 else None
+
+    def _forward_uploads(self, parser, self_id):
+        """Hand scores the game logged while Next was watching to the rating history."""
+        record = getattr(self.history, 'record_game_upload', None)
+        uploads = getattr(parser, 'uploads', None)
+        if not record or not uploads or not STEAM_ID.fullmatch(self_id or ''):
+            return
+        for upload in uploads:
+            if not upload.get('live') or upload.get('sent'):
+                continue
+            upload['sent'] = True
+            try:
+                record(self_id, upload['score'], upload['extra'], upload['wins'], upload['losses'], upload['at'])
+            except Exception:
+                logging.exception('Could not store a score upload from the Forts log')
+
     def _ask_forts_tools(self, self_id, now, match):
         try:
             tools = self._tools()
@@ -581,13 +671,17 @@ class LiveMatchService:
             other, live = tools.live_opponent(self_id)
             if not other:
                 return
-            started = datetime.fromisoformat(live.get('started_utc') or '').timestamp()
+            started = utc_timestamp(live, ('started_utc', 'first_seen_utc', 'start_utc', 'started_at'))
+            if started is None:
+                return
             with self.lock:
                 previous = self.opponent or {}
                 if (self.match_ref is not match or self.follower.parser.match is not match or self._tools() is not tools
                         or match['phase'] not in ('select', 'loading', 'playing') or not self.game_running
                         or previous.get('steam_id') or other['steam_id'] == self_id
-                        or not -120 <= started - match['phase_at'] <= 120):
+                        # Compare with the moment we were matched: phase_at moves on at loading
+                        # and launch. A stale listing of our previous game is several minutes older.
+                        or not -180 <= started - (match.get('matched_at') or match['phase_at']) <= 300):
                     return
                 own_map, public_map = match.get('map'), live.get('map')
                 if own_map and public_map and own_map.casefold().removesuffix(' 1v1') != public_map.casefold().removesuffix(' 1v1'):
@@ -769,6 +863,7 @@ class LiveMatchService:
                 'result': result,
                 'last_match': dict(self.last_match) if self.last_match else None,
                 'loading_ping_ms': dict(match['loading_ping_ms']),
+                'opponent_score': match.get('opponent_score'),
                 'roster': roster,
                 'tokens_known': len(self.book),
                 'fortstools': dict({'enabled': self.settings['fortstools']}, **(tools.status() if tools else {})),

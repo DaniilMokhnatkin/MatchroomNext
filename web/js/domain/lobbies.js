@@ -1,5 +1,12 @@
 // Pure lobby logic: filtering, sorting and activity summaries.
 
+// Steam's public snapshots expose the room title but no enabled-mod list.
+const VANILLA_PLUS_TITLE = /(?<![\p{L}\p{N}])(?:vanill?a|ванил{1,2}а)[\s_.\p{Pd}]*(?:plus|плюс|\+)(?![\p{L}+])/iu;
+
+function isVanillaPlus(row) {
+  return VANILLA_PLUS_TITLE.test((row.name || '').normalize('NFKC'));
+}
+
 export function isWatchable(row) {
   return row.in_progress === true || row.free_slots === 0;
 }
@@ -15,12 +22,15 @@ export function tabOf(row) {
 }
 
 export function tabCounts(rows) {
-  const counts = { recruiting: 0, watching: 0, all: 0, ranked: 0 };
+  const counts = { recruiting: 0, watching: 0, all: 0, ranked: 0, vanillaPlus: 0 };
   for (const row of rows) {
     if (row.own) continue;
     const tab = tabOf(row);
     counts[tab]++;
-    if (tab !== 'ranked') counts.all++;
+    if (tab !== 'ranked') {
+      counts.all++;
+      if (isVanillaPlus(row)) counts.vanillaPlus++;
+    }
   }
   return counts;
 }
@@ -31,6 +41,7 @@ export function filterLobbies(rows, { tab = 'recruiting', query = '', noPassword
   const filtered = rows.filter(row => {
     if (row.own) return false;
     if (tab === 'ranked' ? row.ranked !== true : row.ranked === true) return false;
+    if (tab === 'vanillaPlus' && !isVanillaPlus(row)) return false;
     if (tab === 'recruiting' && isWatchable(row)) return false;
     if (tab === 'watching' && !isWatchable(row)) return false;
     if (noPassword && row.password !== false) return false;

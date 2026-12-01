@@ -88,6 +88,13 @@ document.addEventListener('keydown', event => {
     else ctx.openPalette();
     return;
   }
+  const openHint = event.key === 'Escape' ? document.querySelector('details.hint[open]') : null;
+  if (openHint) {
+    // Hints and the ranked search list close like menus.
+    openHint.removeAttribute('open');
+    openHint.querySelector('summary')?.focus();
+    return;
+  }
   if (event.key === 'Escape' && state.ui.menu) {
     toggleMenu(false);
     requestAnimationFrame(() => document.querySelector('.account-btn')?.focus());

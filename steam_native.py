@@ -192,8 +192,10 @@ def activity():
         class CurrentPlayers(C.Structure):
             _fields_ = [('success', C.c_uint8), ('players', C.c_int32)]
 
+        fn('ISteamMatchmaking_AddRequestLobbyListDistanceFilter', None,
+           C.c_void_p, C.c_int)(matchmaking, 3)  # worldwide, like the lobby list
         fn('ISteamMatchmaking_AddRequestLobbyListResultCountFilter', None,
-           C.c_void_p, C.c_int)(matchmaking, 50)
+           C.c_void_p, C.c_int)(matchmaking, 100)
         lobby_handle = fn('ISteamMatchmaking_RequestLobbyList', C.c_uint64,
                           C.c_void_p)(matchmaking)
         lobby_list = wait(lobby_handle, LobbyList, 510)
@@ -211,7 +213,7 @@ def activity():
 
         ranked_lobbies = set()
         waiting_players = 0
-        for index in range(min(int(lobby_list.count), 50)):
+        for index in range(min(int(lobby_list.count), 100)):
             lobby_id = get_lobby(matchmaking, index)
             values = {}
             for data_index in range(max(0, data_count(matchmaking, lobby_id))):
@@ -236,7 +238,7 @@ def activity():
             'online_players': max(0, int(current.players)) if current.success else None,
             'ranked_waiting_lobbies': len(ranked_lobbies),
             'ranked_waiting_players': waiting_players,
-            'truncated': int(lobby_list.count) >= 50,
+            'truncated': int(lobby_list.count) >= 100,
             'checked_at': time.time(),
         }
     finally:

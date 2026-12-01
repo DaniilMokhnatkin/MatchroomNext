@@ -147,6 +147,8 @@ def make_server(initial: list[dict], default_my_id: str | None = None, history=N
                 value['ranked_radar'] = radar.snapshot(history.owner_steam_id if history else '')
             if lobby_state is not None:
                 value['lobbies'] = lobby_state
+                from lobby_service import ranked_queue
+                value['ranked_queue'] = ranked_queue(lobby_state)
             if notifier:
                 value['notifications'] = notifier.snapshot()
             if live:

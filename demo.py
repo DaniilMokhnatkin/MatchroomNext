@@ -287,7 +287,7 @@ class DemoLobbies:
         samples = [{'at': (now - timedelta(seconds=300 - i * 60)).isoformat(), 'players': value}
                    for i, value in enumerate([1, 1, 2, 3, 3, 4])]
         rows = []
-        names = ['Тренировка 2v2 / Training', 'Northwind’s room', 'Evening artillery', 'Last stand', 'Private practice',
+        names = ['Vanilla Plus | Тренировка 2v2', 'Northwind’s room', 'Evening artillery', 'Vanilla+ Last stand', 'Ванила плюс | Private practice',
                  'A quiet valley', 'Ranked duel', 'Open fort', 'Комната Win']
         for index, name in enumerate(names):
             players = [4, 2, 3, 4, 1, None, 1, 2, 3][index]

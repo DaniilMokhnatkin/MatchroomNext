@@ -364,3 +364,118 @@ class FortsToolsTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class LiveSourcesTests(unittest.TestCase):
+    """Opponent and score sources that do not depend on catching a lobby in time."""
+
+    def _service(self, folder, log_text, history, lobbies=None, clock=None):
+        users = Path(folder) / 'users'
+        (users / SELF).mkdir(parents=True)
+        log = users / SELF / 'log.txt'
+        log.write_bytes(('\ufeff' + log_text).encode('utf-16-le'))
+        service = LiveMatchService(folder, history=history, lobbies=lobbies, running=lambda: True,
+                                   users_dir=users, clock=clock or (lambda: 1000.0))
+        service._load_intel = lambda key: None
+        return service, log
+
+    def test_hosted_opponent_comes_from_the_replay_header_at_launch(self):
+        class History:
+            owner_steam_id = SELF
+
+            def live_record(self):
+                return {'live_discovered_at': 1000.0, 'players': [
+                    {'steam_id': SELF, 'side': 1, 'role': 'self'},
+                    {'steam_id': JOINER, 'side': 2, 'role': 'opponent', 'name': 'Player'}]}
+
+        class Lobbies:
+            def snapshot(self):
+                return {'lobbies': [{'id': '109775243006731928', 'owner_id': SELF, 'ranked': True, 'players': 2,
+                                     'tokens': ['dddddddddddddddd', 'cccccccccccccccc'], 'map': 'Hillfort'}]}
+
+            def refresh(self):
+                pass
+
+        launched = '\r\n'.join(HOST_LOG.splitlines()[:12]) + '\r\n'
+        with tempfile.TemporaryDirectory() as folder:
+            service, _ = self._service(folder, launched, History(), Lobbies())
+            service.tick()
+            opponent = service.snapshot()['opponent']
+            self.assertEqual((opponent['steam_id'], opponent['source']), (JOINER, 'replay'))
+            self.assertIsNone(opponent.get('name'))  # "Player" is the hidden ranked name
+            self.assertEqual(service.book.get('cccccccccccccccc'), JOINER)
+            service.close()
+
+    def test_only_uploads_written_while_watching_reach_the_history(self):
+        calls = []
+
+        class History:
+            owner_steam_id = SELF
+
+            def record_game_upload(self, *args):
+                calls.append(args)
+
+        clock = [1000.0]
+        old = ('Logged into Steam as Northwind (76561197960265901)\r\n'
+               'UploadLeaderboardScore 4313 (1012), 41 won, 15 lost (min 40, 15)\r\n')
+        with tempfile.TemporaryDirectory() as folder:
+            service, log = self._service(folder, old, History(), clock=lambda: clock[0])
+            service.tick()
+            self.assertEqual(calls, [])
+            with log.open('ab') as stream:
+                stream.write('5021.4: UploadLeaderboardScore 4320 (1013), 42 won, 15 lost (min 40, 15)\r\n'
+                             .encode('utf-16-le'))
+            clock[0] = 1010.0
+            service.tick()
+            service.tick()
+            self.assertEqual(calls, [(SELF, 4320, 1013, 42, 15, 1010.0)])
+            service.close()
+
+    def test_launch_line_gives_the_opponent_score(self):
+        parser = feed('Entering RankedMatchScreen\nRandomly selecting map Hillfort for 1v1 match\n'
+                      '4918.6: Team 2: score 4127')
+        self.assertEqual(parser.match['opponent_score'], 4127)
+        self.assertEqual(parser.match['matched_at'], 1.0)
+
+    def test_forts_tools_listing_is_matched_to_the_matching_moment(self):
+        # Before, the window followed phase_at, which moves at loading and launch,
+        # so a correct listing found during the game was thrown away.
+        listing = {'steam_id': HOST, 'name': 'Opponent', 'score': 4099}
+
+        class Tools:
+            def live_opponent(self, self_id):
+                return listing, {'started_utc': '1970-01-01T00:17:00Z', 'map': None, 'players': []}
+
+            def status(self):
+                return {}
+
+        with tempfile.TemporaryDirectory() as folder:
+            service = LiveMatchService(folder, tools=Tools(), running=lambda: True)
+            match = service.follower.parser.match
+            match.update(ranked=True, phase='playing', matched_at=1000.0, phase_at=1150.0)
+            service.match_ref, service.game_running = match, True
+            service._ask_forts_tools(SELF, 1160.0, match)
+            self.assertEqual(service.opponent['steam_id'], HOST)
+            self.assertEqual(service.opponent['source'], 'forts_tools')
+            service.close()
+
+
+class RankedQueueTests(unittest.TestCase):
+    def test_open_ranked_hosts_are_listed_by_score(self):
+        from lobby_service import ranked_queue
+        rows = [
+            {'ranked': True, 'in_progress': False, 'own': False, 'owner_id': HOST, 'host': 'Ananas', 'players': 1,
+             'rank_score': 4127, 'map': 'Vanilla'},
+            {'ranked': True, 'in_progress': False, 'own': False, 'owner_id': JOINER, 'host': 'Player', 'players': 1,
+             'rank_score': 4300, 'map': ''},
+            {'ranked': True, 'in_progress': False, 'own': True, 'owner_id': SELF, 'host': 'Me', 'players': 1},
+            {'ranked': True, 'in_progress': True, 'own': False, 'owner_id': '76561197960265903', 'players': 2},
+            {'ranked': True, 'in_progress': False, 'own': False, 'owner_id': '76561197960265904', 'players': 2},
+            {'ranked': False, 'in_progress': False, 'own': False, 'owner_id': '76561197960265905', 'players': 1},
+        ]
+        queue = ranked_queue({'fresh': True, 'game_running': True, 'lobbies': rows, 'checked_at': 'now'})
+        self.assertEqual(queue['count'], 2)
+        self.assertEqual([p['steam_id'] for p in queue['players']], [JOINER, HOST])
+        self.assertIsNone(queue['players'][0]['name'])  # the hidden ranked name is not a nickname
+        self.assertEqual(queue['players'][1], {'steam_id': HOST, 'name': 'Ananas', 'score': 4127, 'map': 'Vanilla'})
+        self.assertIsNone(ranked_queue({'fresh': False, 'lobbies': rows}))

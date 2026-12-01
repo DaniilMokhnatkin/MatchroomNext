@@ -93,9 +93,15 @@ test('Steam ID validation', () => {
 
 test('online counters never turn unknown into zero', () => {
   const now = Date.now();
-  assert.deepEqual(activityValues({ checked_at: now / 1000, status: 'ok', game_running: true, online_players: 642, ranked_waiting_players: 0 }, now), { online: 642, queue: 0, truncated: false });
-  assert.deepEqual(activityValues({ checked_at: (now - 100000) / 1000, status: 'ok', online_players: 642, ranked_waiting_players: 3 }, now), { online: null, queue: null, truncated: false });
-  assert.deepEqual(activityValues({ checked_at: now / 1000, status: 'partial', game_running: false, online_players: 642, ranked_waiting_players: null }, now), { online: 642, queue: null, truncated: false });
+  assert.deepEqual(activityValues({ checked_at: now / 1000, status: 'ok', game_running: true, online_players: 642, ranked_waiting_players: 0 }, now), { online: 642, queue: 0, truncated: false, players: null });
+  assert.deepEqual(activityValues({ checked_at: (now - 100000) / 1000, status: 'ok', online_players: 642, ranked_waiting_players: 3 }, now), { online: null, queue: null, truncated: false, players: null });
+  assert.deepEqual(activityValues({ checked_at: now / 1000, status: 'partial', game_running: false, online_players: 642, ranked_waiting_players: null }, now), { online: 642, queue: null, truncated: false, players: null });
+  // The worldwide lobby list names the waiting players and replaces the regional counter.
+  const queue = { count: 2, players: [{ steam_id: '76561198813692958', name: 'Host', score: 4127, map: 'Vanilla' }, { steam_id: '76561198813692959', name: null, score: 3900, map: null }] };
+  const listed = activityValues({ checked_at: now / 1000, status: 'ok', game_running: true, online_players: 642, ranked_waiting_players: 1, truncated: true }, now, queue);
+  assert.equal(listed.queue, 2);
+  assert.equal(listed.truncated, false);
+  assert.deepEqual(listed.players.map(p => p.score), [4127, 3900]);
 });
 
 test('lobby filters, favorites, sorting and own-room exclusion', () => {
@@ -113,9 +119,35 @@ test('lobby filters, favorites, sorting and own-room exclusion', () => {
   assert.equal(filter({ query: 'no such host' }).length, 0);
   assert.ok(isWatchable(rows.find(r => r.id === 'full')));
   assert.equal(comparisonCandidate(rows).id, 'growth');
-  assert.deepEqual(tabCounts(rows), { recruiting: 4, watching: 2, all: 6, ranked: 1 });
+  assert.deepEqual(tabCounts(rows), { recruiting: 4, watching: 2, all: 6, ranked: 1, vanillaPlus: 0 });
   assert.equal(activitySummary(rows[7], { fresh: true }).kind, 'unknown');
   assert.equal(activitySummary({ ...rows[7], activity: { SampleCount: 3, NetChange: 2, CoverageSeconds: 120 } }, { fresh: true }).kind, 'net');
+});
+
+test('Vanilla Plus tab matches public room titles across lobby states', () => {
+  const rows = [
+    { id: 'english', name: '[RU] VANILLA PLUS | 2v2', free_slots: 2, in_progress: false, password: false },
+    { id: 'plus', name: 'Vanilla+\u00a0', free_slots: 0, in_progress: true, password: false },
+    { id: 'russian', name: 'Ванила плюс 3v3', free_slots: 2, in_progress: false, password: true },
+    { id: 'russian-plus', name: 'Ванилла＋', free_slots: null, in_progress: null, password: null },
+    { id: 'joined', name: 'VanillaPlus v2', free_slots: 1, in_progress: false, password: false },
+    { id: 'separated', name: 'vanilla–plus', free_slots: 1, in_progress: false, password: false },
+    { id: 'own', name: 'Vanilla Plus', own: true },
+    { id: 'plain', name: 'Vanilla', map: 'Vanilla Plus', host: 'Vanilla+' },
+    { id: 'longer', name: 'Supervanilla plushed' },
+    { id: 'suffix', name: 'Vanilla Pluses' },
+    { id: 'double-plus', name: 'Vanilla++' },
+    { id: 'unnamed' },
+  ];
+  const show = options => filterLobbies(rows, { tab: 'vanillaPlus', ...options }).map(row => row.id).sort();
+  assert.deepEqual(show(), ['english', 'joined', 'plus', 'russian', 'russian-plus', 'separated']);
+  assert.deepEqual(show({ noPassword: true }), ['english', 'joined', 'plus', 'separated']);
+  assert.deepEqual(show({ favoritesOnly: true, favorites: ['russian', 'plain'] }), ['russian']);
+  assert.deepEqual(show({ query: '3v3' }), ['russian']);
+  assert.equal(tabCounts(rows).vanillaPlus, 6);
+  assert.equal(tabCounts(rows).all, 11);
+  assert.ok(filterLobbies(rows, { tab: 'recruiting' }).some(row => row.id === 'english'));
+  assert.ok(filterLobbies(rows, { tab: 'watching' }).some(row => row.id === 'plus'));
 });
 
 test('router keeps old links and encodes ids', () => {

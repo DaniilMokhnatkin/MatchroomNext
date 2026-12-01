@@ -23,7 +23,8 @@ _profile_cache_path = None
 _profile_pending = set()
 _rankings = {}
 _lock = threading.Lock()
-_native_lock = threading.Lock()
+from steam_service import SteamTurn
+_native_lock = SteamTurn()
 PROFILE_CACHE_SECONDS = 7 * 24 * 3600
 PROFILE_RETRY_SECONDS = 120
 RANKING_CACHE_SECONDS = 60
@@ -157,14 +158,17 @@ def profile(steam_id, force=False):
             _profile_pending.discard(steam_id)
 
 
-def rankings(season, ids, force=False, leader_id=None):
+def rankings(season, ids, force=False, leader_id=None, urgent=None):
+    """Read leaderboard rows; forced reads (match start and result checks) go first."""
     key = (season, tuple(sorted(ids)), leader_id)
+    if urgent is None:
+        urgent = force
     if not forts_running():
         cached = _rankings.get(key)
         return (dict(cached[1], game_running=False, paused=True) if cached else
                 {'status': 'paused', 'game_running': False, 'players': {},
                  'message': 'Forts закрыта. Проверка рейтинга приостановлена.'})
-    with _native_lock:
+    with (_native_lock.urgent() if urgent else _native_lock):
         if not forts_running(refresh=True):
             cached = _rankings.get(key)
             return (dict(cached[1], game_running=False, paused=True) if cached else

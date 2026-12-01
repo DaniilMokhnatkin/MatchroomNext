@@ -6,7 +6,7 @@ import { routeHash } from '../lib/router.js';
 import { activityValues } from '../domain/activity.js';
 import {
   ownerId, ownerRating, nameOf, toggleMenu, chooseAccount, openDialog, setRemoteLanguage, toggleDemoEmpty, dismissToast,
-  loadOwner, toast, store, hideAccount, installUpdate, dismissUpdate,
+  loadOwner, toast, store, hideAccount, installUpdate, dismissUpdate, loadProfiles,
 } from '../app/controller.js';
 import { avatar, iconButton, kbd, segmented, button } from '../ui/components.js';
 import { overviewView, overviewScope } from './overview.js';
@@ -76,19 +76,44 @@ function titleFor(state) {
   return { title: t('lobbies'), sub: t(status) };
 }
 
+function queueChip(values, checked) {
+  const content = [
+    h('span', { class: 'status-dot', 'aria-hidden': 'true' }),
+    h('span', { class: 'num' }, values.queue === null ? '—' : number(values.queue) + (values.truncated ? '+' : '')),
+    h('span', { class: 'live-chip-label' }, t('queueLabel')),
+  ];
+  const classes = ['live-chip', { 'is-unknown': values.queue === null }];
+  if (!values.players) {
+    return h('span', { class: classes, 'data-tone': 'accent', title: t('queueHint') + (checked ? '\n' + checked : '') }, content);
+  }
+  const state = store.get();
+  const close = event => event.currentTarget.closest('details')?.removeAttribute('open');
+  const rows = values.players.map(player => h('a', { class: 'menu-item queue-player', href: routeHash('player', player.steam_id), onClick: close },
+    h('span', { class: 'menu-item-text' },
+      h('span', { class: 'ellipsis' }, nameOf(player.steam_id, state) || player.name || 'Steam ' + player.steam_id.slice(-6)),
+      player.map ? h('small', { class: 'muted ellipsis' }, player.map) : null),
+    player.score !== null && player.score !== undefined ? h('span', { class: 'num muted' }, number(player.score)) : null));
+  return h('details', {
+    class: 'hint hint-end queue-menu', 'data-keep-open': '',
+    onToggle: event => { if (event.currentTarget.open) loadProfiles(values.players.map(player => player.steam_id)); },
+  },
+    h('summary', { class: classes, 'data-tone': 'accent', 'aria-label': t('queueListTitle'),
+      title: t('queueListHint') + (checked ? '\n' + checked : '') }, content),
+    h('div', { class: 'hint-pop queue-pop', role: 'group', 'aria-label': t('queueListTitle') },
+      h('span', { class: 'caps menu-caption' }, t('queueListTitle')),
+      rows.length ? rows : h('p', { class: 'muted queue-empty' }, t('queueListEmpty'))));
+}
+
 function statusChips(state) {
   const data = state.app.game_activity || {};
-  const values = activityValues(data);
+  const values = activityValues(data, Date.now(), state.app.ranked_queue);
   const checked = data.checked_at ? t('checkedAt', { time: time(new Date(typeof data.checked_at === 'number' ? data.checked_at * 1000 : data.checked_at)) }) : '';
   return h('div', { class: 'topbar-status' },
     h('span', { class: ['live-chip', { 'is-unknown': values.online === null }], 'data-tone': 'win', title: t('onlineHint') + (checked ? '\n' + checked : '') },
       h('span', { class: 'status-dot', 'aria-hidden': 'true' }),
       h('span', { class: 'num' }, values.online === null ? '—' : number(values.online)),
       h('span', { class: 'live-chip-label' }, t('onlineLabel'))),
-    h('span', { class: ['live-chip', { 'is-unknown': values.queue === null }], 'data-tone': 'accent', title: t('queueHint') + (checked ? '\n' + checked : '') },
-      h('span', { class: 'status-dot', 'aria-hidden': 'true' }),
-      h('span', { class: 'num' }, values.queue === null ? '—' : number(values.queue) + (values.truncated ? '+' : '')),
-      h('span', { class: 'live-chip-label' }, t('queueLabel'))));
+    queueChip(values, checked));
 }
 
 function accountMenu(state, ctx) {

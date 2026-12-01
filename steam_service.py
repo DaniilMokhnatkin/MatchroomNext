@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 from itertools import count
 from pathlib import Path
@@ -27,6 +28,62 @@ from game_process import forts_running
 NATIVE_GAP_SECONDS = 1.0
 NATIVE_FAILURES_BEFORE_PAUSE = 3
 NATIVE_PAUSE_SECONDS = 90
+# Rating lookups back off briefly: a finished match waits for them.
+RATING_PAUSE_SECONDS = 30
+RATING_MAX_PAUSE_SECONDS = 120
+
+
+class SteamTurn:
+    """One Steamworks job at a time; urgent rating lookups go before radar and lobby reads.
+
+    Before, the match-start snapshot queued behind a radar sweep (up to 30 s) and
+    lobby reads (up to 22 s each) on a plain lock with no ordering, and could miss
+    the moment the match began.
+    """
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._busy = False
+        self._urgent_waiting = 0
+
+    def acquire(self, urgent=False):
+        with self._condition:
+            if urgent:
+                self._urgent_waiting += 1
+                try:
+                    while self._busy:
+                        self._condition.wait()
+                finally:
+                    self._urgent_waiting -= 1
+            else:
+                while self._busy or self._urgent_waiting:
+                    self._condition.wait()
+            self._busy = True
+        return True
+
+    def release(self):
+        with self._condition:
+            self._busy = False
+            self._condition.notify_all()
+
+    def urgent_waiting(self):
+        with self._condition:
+            return self._urgent_waiting > 0
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *_exc):
+        self.release()
+
+    @contextmanager
+    def urgent(self):
+        self.acquire(urgent=True)
+        try:
+            yield self
+        finally:
+            self.release()
 
 
 def retry_after_seconds(value):
@@ -108,8 +165,13 @@ class NativeService:
         self.directory: tempfile.TemporaryDirectory | None = None
         self.ids = count(1)
         self.last_call = 0.0
-        self.failures = 0
-        self.paused_until = 0.0
+        # Radar and lobby failures must not stop rating lookups, and the other way round.
+        self.failures = {}
+        self.paused_until = {}
+
+    @staticmethod
+    def _group(op: str) -> str:
+        return 'rating' if op == 'lookup' else 'background'
 
     # -- process management -------------------------------------------------
     def _start(self) -> None:
@@ -166,11 +228,13 @@ class NativeService:
     # -- requests -----------------------------------------------------------
     def call(self, op: str, args: list, timeout: float = 25.0) -> dict:
         """Run one operation. Never raises; returns a status dict."""
+        group = self._group(op)
         with self.lock:
             now = time.monotonic()
-            if now < self.paused_until:
+            paused_until = self.paused_until.get(group, 0.0)
+            if now < paused_until:
                 return {'status': 'unavailable', 'message': 'Steam временно ограничил запросы, ждём.',
-                        'retry_in': int(self.paused_until - now), 'players': {}}
+                        'retry_in': int(paused_until - now), 'players': {}}
             # The helper only lives while Forts runs, as a short-lived worker did.
             if not forts_running():
                 self.stop()
@@ -195,26 +259,31 @@ class NativeService:
                         break
                 self.last_call = time.monotonic()
                 if result.get('status') in ('unavailable', 'error'):
-                    self._failed()
+                    self._failed(group)
                 else:
-                    self.failures = 0
+                    self.failures[group] = 0
                 return result
             except (queue.Empty, OSError, RuntimeError, ValueError) as exc:
                 logging.warning('Steam helper call %s failed: %s', op, exc)
                 self.stop()
-                self._failed()
+                self._failed(group)
                 return {'status': 'error', 'message': 'Не удалось прочитать данные Steam.', 'players': {}}
 
-    def _failed(self) -> None:
-        self.failures += 1
-        if self.failures >= NATIVE_FAILURES_BEFORE_PAUSE:
-            self.paused_until = time.monotonic() + NATIVE_PAUSE_SECONDS * min(8, 2 ** (self.failures - NATIVE_FAILURES_BEFORE_PAUSE))
-            self.stop()
-            logging.warning('Steam helper failed %s times; pausing until %.0f s from now.',
-                            self.failures, self.paused_until - time.monotonic())
+    def _failed(self, group: str = 'background') -> None:
+        failures = self.failures[group] = self.failures.get(group, 0) + 1
+        if failures >= NATIVE_FAILURES_BEFORE_PAUSE:
+            step = 2 ** min(failures - NATIVE_FAILURES_BEFORE_PAUSE, 16)
+            if group == 'rating':
+                pause = min(RATING_MAX_PAUSE_SECONDS, RATING_PAUSE_SECONDS * step)
+            else:
+                pause = NATIVE_PAUSE_SECONDS * min(8, step)
+                self.stop()
+            self.paused_until[group] = time.monotonic() + pause
+            logging.warning('Steam helper failed %s times (%s); pausing %.0f s.', failures, group, pause)
 
     def blocked_for(self) -> float:
-        return max(0.0, self.paused_until - time.monotonic())
+        now = time.monotonic()
+        return max([0.0] + [until - now for until in self.paused_until.values()])
 
 
 native = NativeService()

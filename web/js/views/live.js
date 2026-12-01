@@ -59,7 +59,8 @@ function sideCard(state, live, { id, summary, board, tone, label, hidden, intern
     avatar({ name, src: profile?.avatar || summary?.avatar, size: 'lg' }),
     h('span', { class: 'caps duel-side-label' }, label),
     id ? h('a', { class: 'duel-name ellipsis', title: t('openDossier'), href: routeHash('player', id) }, name) : h('strong', { class: 'duel-name ellipsis', title: name }, name),
-    h('span', { class: 'num duel-rank' }, rankText(row.rank ?? summary?.rank, row.score ?? summary?.score)),
+    h('span', { class: 'num duel-rank' }, !(row.rank ?? summary?.rank) && Number.isFinite(row.score)
+      ? t('pointsN', { count: row.score }) : rankText(row.rank ?? summary?.rank, row.score ?? summary?.score)),
     internal ? chip(t('internalShort', { value: number(internal) }), { tone: 'neutral' }) : null,
     tone === 'them' && id && validSteamId(id) ? externalLink({
       href: 'https://steamcommunity.com/profiles/' + id, label: t('steamProfile'), demo: isDemo(state),
@@ -75,6 +76,8 @@ function duel(state, live) {
     : typeof live.opponent?.win_chance === 'number' ? 1 - live.opponent.win_chance : null;
   const stake = stakes(chance);
   const board = intel.board || {};
+  // Forts prints the opponent's score at launch even while the opponent stays hidden.
+  const loggedScore = Number.isFinite(live.opponent_score) ? { score: live.opponent_score } : null;
   return h('section', { class: 'duel panel' },
     sideCard(state, live, { id: own, summary: intel.self, board: board[own], tone: 'you', label: t('you'), internal: intel.internal?.[own] ?? intel.self?.internal_rating }),
     h('div', { class: 'duel-center' },
@@ -89,7 +92,7 @@ function duel(state, live) {
         hint(t('stakeHint'), t('aboutData'))) : null,
       live.map ? chip(live.map, { icon: 'map' }) : null,
       intel.chance_basis ? h('small', { class: 'muted' }, t(intel.chance_basis === 'internal' ? 'basisInternal' : 'basisScore')) : null),
-    sideCard(state, live, { id: opponentId, summary: intel.opponent, board: opponentId ? board[opponentId] : null, tone: 'them', label: t('opponent'), hidden: !opponentId, internal: opponentId ? intel.internal?.[opponentId] ?? intel.opponent?.internal_rating : null }));
+    sideCard(state, live, { id: opponentId, summary: intel.opponent, board: (opponentId ? board[opponentId] : null) || loggedScore, tone: 'them', label: t('opponent'), hidden: !opponentId, internal: opponentId ? intel.internal?.[opponentId] ?? intel.opponent?.internal_rating : null }));
 }
 
 function formatValue(row, value) {
