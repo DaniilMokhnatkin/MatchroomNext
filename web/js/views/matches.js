@@ -1,18 +1,23 @@
 // Matches: archive list on the left, the selected match on the right.
 import { h } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
-import { t, number, signed, dateLong, dateShort, time, dayLabel, getLanguage } from '../lib/i18n.js';
+import { t, number, signed, percent, dateLong, dateShort, time, dayLabel, getLanguage } from '../lib/i18n.js';
 import { mapImageUrl } from '../lib/api.js';
 import { routeHash } from '../lib/router.js';
 import {
-  pair, outcome, ratingChange, dateOf, filterMatches, seasonsOf, historicalRating, boardKey, modeLabel, ORIGINAL_AUTHOR_ID,
+  pair, outcome, ratingChange, dateOf, filterMatches, seasonsOf, historicalRating, boardKey, modeLabel, summarize, isDeveloper,
+  deltaTone as valueTone, ORIGINAL_AUTHOR_ID,
 } from '../domain/matches.js';
+import { groupSessions, losingRuns, filterOptions, meetingStats } from '../domain/archive.js';
 import {
   store, ownerId, nameOf, playerName, selectedMatch, isDemo, loadMatchSteam, loadEncounters, encountersKey, retryProfile,
-  copyText, toast, toggleWatch, openSettings,
+  copyText, toast, toggleWatch, openSettings, watchReplay, loadReplay, loadProfiles, saveNote, CLEAR_FILTERS,
 } from '../app/controller.js';
+import { insightsPanel } from './replay.js';
 import { button, chip, select, searchField, avatar, callout, emptyState, skeleton, externalLink, iconButton, picture } from '../ui/components.js';
-import { resultText, resultChip, RESULT_TONE, deltaShort, deltaTitle, deltaTone, roleText, rankText } from './common.js';
+import {
+  resultText, resultChip, RESULT_TONE, deltaShort, deltaTitle, deltaTone, roleText, rankText, devBadge, commanderLabel, dossierLink,
+} from './common.js';
 
 const PAGE = 80;
 
@@ -27,70 +32,177 @@ export function visibleMatches(state) {
 
 /* ---------- List ---------- */
 
-function listRow(state, ctx, match, selected) {
+const FILTER_KEYS = ['query', 'season', 'result', 'opponent', 'map', 'commander', 'tier', 'period'];
+const EXTRA_FILTERS = ['period', 'tier', 'map', 'commander'];
+
+// Computed over the whole archive, so they are kept until the archive or owner changes.
+let archiveMemo = { matches: null, own: null, tilt: new Set(), options: { maps: [], own: [], theirs: [] } };
+function archiveFacts(state) {
+  const own = ownerId(state);
+  if (archiveMemo.matches !== state.matches || archiveMemo.own !== own) {
+    archiveMemo = { matches: state.matches, own, tilt: losingRuns(state.matches, own), options: filterOptions(state.matches, own) };
+  }
+  return archiveMemo;
+}
+
+const setFilter = patch => store.merge('matchesUi', { ...patch, limit: PAGE });
+
+function listRow(state, ctx, match, selected, tilt) {
   const own = ownerId(state);
   const [left, right] = pair(match, own);
   const result = outcome(match, own);
   const change = ratingChange(match, left?.steam_id);
   const date = dateOf(match);
   const opponent = playerName(right, state);
+  const rivalId = right?.steam_id || '';
+  const rank = rivalId ? match.historical_ranks?.[rivalId]?.rank : null;
+  const mine = match.commanders?.[left?.side], his = match.commanders?.[right?.side];
+  const picks = mine || his ? commanderLabel(state, mine) + ' vs ' + commanderLabel(state, his) : '';
+  const src = rivalId ? state.profiles[rivalId]?.avatar : null;
   return h('a', {
-    key: match.match_id, class: ['match-row', { 'is-selected': selected }], href: routeHash('matches', match.match_id),
+    key: match.match_id, class: ['match-row', { 'is-selected': selected, 'is-tilt': tilt }], href: routeHash('matches', match.match_id),
     'data-result': result, 'aria-current': selected ? 'true' : null, 'data-match-id': match.match_id,
-    'data-sig': [match.match_id, selected, opponent, result, change.kind, change.value, getLanguage()].join('|'),
+    title: tilt ? t('losingRunHint') : null,
+    'data-sig': [match.match_id, selected, tilt, opponent, result, change.kind, change.value, rank, src, match.note, picks, getLanguage()].join('|'),
     onClick(event) { event.preventDefault(); ctx.router.go('matches', match.match_id, { replace: true }); },
   },
   h('span', { class: 'match-row-mark', 'aria-hidden': 'true' }),
+  dossierLink(rivalId, avatar({ name: opponent, src, size: 'sm', dev: isDeveloper(rivalId) }), { nested: true, className: 'match-row-avatar' }),
   h('span', { class: 'match-row-main' },
-    h('strong', { class: 'ellipsis' }, opponent),
-    h('small', { class: 'ellipsis' }, resultText(result) + ' · ' + (match.map || 'Forts'))),
+    h('span', { class: 'match-row-title' },
+      h('strong', { class: 'ellipsis' }, opponent),
+      devBadge(rivalId, { compact: true }),
+      rank > 0 ? h('span', { class: ['match-row-rank', 'num', { 'is-top': rank <= 20 }], title: t('rankAtMatch') }, '№' + number(rank)) : null),
+    h('small', { class: 'ellipsis' },
+      h('span', { class: 'sr-only' }, resultText(result) + ' · '),
+      [match.map || 'Forts', picks].filter(Boolean).join(' · '))),
   h('span', { class: 'match-row-side' },
     h('span', { class: ['num', 'match-row-delta', 'tone-' + deltaTone(change)], title: deltaTitle(change) }, deltaShort(change)),
-    h('time', { class: 'num' }, time(date))));
+    h('span', { class: 'match-row-time' },
+      match.note ? h('span', { class: 'match-row-note', title: match.note }, icon('note', 'icon-sm')) : null,
+      h('time', { class: 'num' }, time(date)))));
+}
+
+/** "Today, 19:05–22:40 · 5–2 · +46" above each run of games without a long break. */
+function sessionHead(session) {
+  const start = session.startAt !== null ? new Date(session.startAt) : null;
+  const end = session.endAt !== null ? new Date(session.endAt) : null;
+  const span = start && end && time(start) !== time(end) ? time(start) + '–' + time(end) : start ? time(start) : '';
+  return h('h3', { class: 'session-head', key: 'session:' + session.matches[0].match_id },
+    h('span', { class: 'caps ellipsis' }, start ? dayLabel(start) + ', ' + span : dayLabel(null)),
+    h('span', { class: 'session-score num' },
+      h('span', { class: 'tone-win' }, number(session.wins)), h('span', { class: 'muted' }, '–'), h('span', { class: 'tone-loss' }, number(session.losses)),
+      session.confirmed ? h('span', { class: ['session-delta', 'tone-' + valueTone(session.delta)] }, signed(session.delta)) : null));
+}
+
+/** What the current filters add up to: games, score, win rate and points. */
+function selectionSummary(state, filtered) {
+  const s = summarize(filtered, ownerId(state));
+  return [
+    h('span', { class: 'list-summary' },
+      h('strong', { class: 'num' }, t('filteredOf', { shown: filtered.length, total: state.matches.length })),
+      h('span', { class: 'num' }, h('span', { class: 'tone-win' }, number(s.wins)), h('span', { class: 'muted' }, '–'), h('span', { class: 'tone-loss' }, number(s.losses))),
+      s.winRate !== null ? h('span', { class: 'num muted' }, percent(s.winRate)) : null,
+      s.deltaSum !== null ? h('span', { class: ['num', 'tone-' + valueTone(s.deltaSum)] }, t('pointsDelta', { value: signed(s.deltaSum), count: Math.abs(s.deltaSum) })) : null),
+    button({ label: t('resetFilters'), variant: 'link', size: 'sm', onClick: () => setFilter(CLEAR_FILTERS) }),
+  ];
+}
+
+function filterLabels(state, ui) {
+  return {
+    period: { today: t('today'), week: t('period7'), month: t('period30') }[ui.period] || '',
+    tier: { top20: t('vsTop20'), top50: t('vsTop50') }[ui.tier] || '',
+    map: ui.map,
+    commander: ui.commander ? t(ui.commander.startsWith('own:') ? 'youPlayedAs' : 'theyPlayedAs', { name: commanderLabel(state, ui.commander.slice(4)) }) : '',
+  };
+}
+
+function moreFilters(state, ui, options) {
+  return h('div', { class: 'list-filters list-filters-more', id: 'archiveFilters' },
+    select({
+      value: ui.period, label: t('period'), onChange: value => setFilter({ period: value }),
+      options: [{ value: '', label: t('periodAll') }, { value: 'today', label: t('today') }, { value: 'week', label: t('period7') }, { value: 'month', label: t('period30') }],
+    }),
+    select({
+      value: ui.tier, label: t('opponentTier'), onChange: value => setFilter({ tier: value }),
+      options: [{ value: '', label: t('anyOpponent') }, { value: 'top20', label: t('vsTop20') }, { value: 'top50', label: t('vsTop50') }],
+    }),
+    select({
+      value: ui.map, label: t('mapFilter'), onChange: value => setFilter({ map: value }),
+      options: [{ value: '', label: t('allMaps') }, ...options.maps.map(map => ({ value: map, label: map }))],
+    }),
+    select({
+      value: ui.commander, label: t('commanderFilter'), onChange: value => setFilter({ commander: value }),
+      options: [{ value: '', label: t('anyCommander') },
+        ...options.own.map(slug => ({ value: 'own:' + slug, label: t('youPlayedAs', { name: commanderLabel(state, slug) }) })),
+        ...options.theirs.map(slug => ({ value: 'opp:' + slug, label: t('theyPlayedAs', { name: commanderLabel(state, slug) }) }))],
+    }));
 }
 
 function listPane(state, ctx, filtered, selectedId) {
   const ui = state.matchesUi;
+  const own = ownerId(state);
   const seasons = seasonsOf(state.matches);
+  const { tilt, options } = archiveFacts(state);
   const rows = [];
-  let previousDay = null;
-  for (const match of filtered.slice(0, ui.limit)) {
-    const date = dateOf(match);
-    const day = date ? date.toDateString() : 'unknown';
-    if (day !== previousDay) {
-      rows.push(h('h3', { class: 'day-head caps', key: 'day:' + day }, dayLabel(date)));
-      previousDay = day;
+  let shown = 0;
+  for (const session of groupSessions(filtered, own)) {
+    if (shown >= ui.limit) break;
+    rows.push(sessionHead(session));
+    for (const match of session.matches) {
+      if (shown++ >= ui.limit) break;
+      rows.push(listRow(state, ctx, match, match.match_id === selectedId, tilt.has(match.match_id)));
     }
-    rows.push(listRow(state, ctx, match, match.match_id === selectedId));
   }
+  // Avatars of the opponents at the top of the list.
+  const rivals = [...new Set(filtered.slice(0, 24).map(match => pair(match, own)[1]?.steam_id).filter(Boolean))].slice(0, 12);
+  if (rivals.some(id => !state.profiles[id])) queueMicrotask(() => loadProfiles(rivals));
+
   const watch = state.app.watch || { enabled: false, folders: [] };
   const errors = state.app.status?.errors || [];
   const watchState = !watch.folders?.length ? 'missing' : !watch.enabled ? 'off' : errors.length ? 'error' : 'on';
   const watchError = state.app.status?.folder_errors?.length ? 'watchFolderError'
     : state.app.status?.replay_errors?.length ? 'watchReplayError' : 'watchError';
   const opponentName = ui.opponent ? nameOf(ui.opponent, state) || state.matches.flatMap(m => m.players || []).find(p => p.steam_id === ui.opponent)?.name || ui.opponent : '';
+  const filtering = FILTER_KEYS.some(key => ui[key]);
+  const extraCount = EXTRA_FILTERS.filter(key => ui[key]).length;
+  const labels = filterLabels(state, ui);
+  const active = [];
+  if (ui.opponent) active.push({ key: 'opponent', label: t('vsOpponent', { name: opponentName }), icon: 'swords' });
+  if (!ui.moreFilters) {
+    for (const key of EXTRA_FILTERS) if (ui[key]) active.push({ key, label: labels[key], icon: { map: 'map', period: 'clock', tier: 'trophy' }[key] });
+  }
 
   return h('aside', { class: 'list-pane', 'aria-label': t('matchArchive') },
     h('div', { class: 'list-tools' },
-      searchField({ id: 'matchSearch', value: ui.query, placeholder: t('matchSearchPlaceholder'), shortcut: '/', onInput: value => store.merge('matchesUi', { query: value, limit: PAGE }) }),
+      h('div', { class: 'list-search-row' },
+        searchField({ id: 'matchSearch', value: ui.query, placeholder: t('matchSearchPlaceholder'), shortcut: '/', onInput: value => setFilter({ query: value }) }),
+        h('button', {
+          type: 'button', class: ['icon-btn', 'list-filter-toggle', { 'is-active': ui.moreFilters || extraCount > 0 }],
+          'aria-label': t('moreFilters'), 'data-tip': t('moreFilters'), 'data-tip-side': 'bottom', 'aria-expanded': String(!!ui.moreFilters), 'aria-controls': 'archiveFilters',
+          onClick: () => store.merge('matchesUi', { moreFilters: !ui.moreFilters }),
+        }, icon('filter'), extraCount ? h('span', { class: 'filter-count num' }, extraCount) : null)),
       h('div', { class: 'list-filters' },
         select({
-          value: ui.season, label: t('season'), onChange: value => store.merge('matchesUi', { season: value, limit: PAGE }),
+          value: ui.season, label: t('season'), onChange: value => setFilter({ season: value }),
           options: [{ value: '', label: t('allSeasons') }, ...seasons.map(s => ({ value: String(s), label: t('seasonN', { n: s }) }))],
         }),
         select({
-          value: ui.result, label: t('result'), onChange: value => store.merge('matchesUi', { result: value, limit: PAGE }),
+          value: ui.result, label: t('result'), onChange: value => setFilter({ result: value }),
           options: [
             { value: '', label: t('allResults') }, { value: 'win', label: t('filterWins') }, { value: 'loss', label: t('filterLosses') },
             { value: 'draw', label: t('filterDraws') }, { value: 'unknown', label: t('filterUnknown') },
           ],
         })),
-      opponentName ? h('div', { class: 'list-active-filter' },
-        chip(t('vsOpponent', { name: opponentName }), { tone: 'accent', icon: 'swords' }),
-        iconButton({ icon: 'close', label: t('clearFilter'), onClick: () => store.merge('matchesUi', { opponent: '' }) })) : null),
-    h('div', { class: 'list-count' },
-      h('span', { class: 'caps' }, t('matchArchive')),
-      h('span', { class: 'num muted' }, filtered.length === state.matches.length ? number(state.matches.length) : t('filteredOf', { shown: filtered.length, total: state.matches.length }))),
+      ui.moreFilters ? moreFilters(state, ui, options) : null,
+      active.length ? h('div', { class: 'list-active-filters' }, active.map(item => h('button', {
+        type: 'button', class: 'filter-chip', key: item.key, title: t('clearFilter'), 'aria-label': t('clearFilter') + ': ' + item.label,
+        onClick: () => setFilter({ [item.key]: '' }),
+      }, item.icon ? icon(item.icon, 'icon-sm') : null, h('span', { class: 'ellipsis' }, item.label), icon('close', 'icon-sm filter-chip-x')))) : null),
+    h('div', { class: ['list-count', { 'is-filtered': filtering }] },
+      filtering && state.loaded ? selectionSummary(state, filtered) : [
+        h('span', { class: 'caps' }, t('matchArchive')),
+        h('span', { class: 'num muted' }, number(state.matches.length))]),
     h('div', { class: 'match-list', id: 'matchList', role: 'list' },
       !state.loaded ? skeleton(6)
         : rows.length ? rows
@@ -111,6 +223,12 @@ function listPane(state, ctx, filtered, selectedId) {
 
 /* ---------- Detail ---------- */
 
+function matchInsights(state, match) {
+  const entry = match.file ? state.replays[match.file] : null;
+  if (match.file && !entry) queueMicrotask(() => loadReplay(match.file));
+  return entry?.data ? insightsPanel(state, entry.data) : null;
+}
+
 function fighter(state, match, player) {
   if (!player) {
     return h('section', { class: 'fighter is-empty' }, h('span', { class: 'caps' }, t('roleOpponent')), h('p', { class: 'muted' }, t('noData')));
@@ -127,14 +245,17 @@ function fighter(state, match, player) {
   const chips = [];
   if (winner) chips.push(chip(t('winner'), { tone: 'win', icon: 'trophy' }));
   if (past?.rank > 0 && past.rank <= 20) chips.push(chip(t('top20'), { tone: 'accent' }));
-  if (player.steam_id === ORIGINAL_AUTHOR_ID) chips.push(chip(t('originalAuthor'), { tone: 'info' }));
+  const dev = devBadge(player.steam_id);
+  if (dev) chips.push(dev);
 
   return h('section', { class: 'fighter', 'data-role': player.role, 'data-side': side },
     h('header', { class: 'fighter-head' }, h('span', { class: 'caps fighter-role' }, roleText(player.role)), h('div', { class: 'fighter-chips' }, chips)),
     h('div', { class: 'fighter-id' },
-      avatar({ name: playerName(player, state), src: profile?.avatar, size: 'lg', tone: side ? 'team-' + side : '' }),
+      dossierLink(player.steam_id, avatar({ name: playerName(player, state), src: profile?.avatar, size: 'lg', tone: side ? 'team-' + side : '', dev: player.steam_id === ORIGINAL_AUTHOR_ID }), { nested: true }),
       h('div', { class: 'fighter-name' },
-        h('h3', { class: 'ellipsis' }, playerName(player, state)),
+        h('h3', { class: 'ellipsis' }, player.steam_id
+          ? h('a', { class: 'fighter-link', href: routeHash('player', player.steam_id), title: t('openDossier') }, playerName(player, state))
+          : playerName(player, state)),
         h('span', { class: 'muted ellipsis' }, commanderName(state, match.commanders?.[player.side])))),
     h('dl', { class: 'fighter-stats' },
       h('div', null,
@@ -203,14 +324,16 @@ function encountersTab(state, ctx, match, right) {
   const wins = all.filter(r => r === 'win').length, losses = all.filter(r => r === 'loss').length;
   return [
     h('div', { class: 'h2h' },
+      dossierLink(right?.steam_id, avatar({ name: playerName(right, state), src: state.profiles[right?.steam_id]?.avatar, size: 'md', dev: isDeveloper(right?.steam_id) })),
       h('div', { class: 'h2h-score num' }, h('span', { class: 'tone-win' }, number(wins)), h('span', { class: 'muted' }, ':'), h('span', { class: 'tone-loss' }, number(losses))),
       h('p', null, t('h2hSummary', { name: playerName(right, state), count: data.total }))),
+    meetingsBreakdown(state, right),
     list.length ? h('ul', { class: 'encounters' }, list.map((item, index) => h('li', { key: item.match_id },
       h('button', {
         type: 'button', class: 'encounter-row',
         onClick() {
           if (!state.matches.some(m => m.match_id === item.match_id)) { toast(t('requestFailed')); return; }
-          store.merge('matchesUi', { query: '', season: '', result: '', opponent: '' });
+          store.merge('matchesUi', CLEAR_FILTERS);
           ctx.router.go('matches', item.match_id, { replace: true });
         },
       },
@@ -219,6 +342,68 @@ function encountersTab(state, ctx, match, right) {
       h('span', { class: 'muted' }, t('seasonN', { n: item.season })),
       resultChip(decided[index]))))) : h('p', { class: 'muted' }, t('noMeetings')),
   ];
+}
+
+function recordBar(wins, losses) {
+  const decided = wins + losses;
+  return h('span', { class: 'meet-record' },
+    h('span', { class: 'meet-bar', 'aria-hidden': 'true' },
+      h('span', { class: 'meet-bar-win', style: { width: decided ? Math.round(wins / decided * 100) + '%' : '0' } })),
+    h('span', { class: 'num' }, h('span', { class: 'tone-win' }, number(wins)), h('span', { class: 'muted' }, '–'), h('span', { class: 'tone-loss' }, number(losses))));
+}
+
+function meetingsBreakdown(state, right) {
+  if (!right?.steam_id) return null;
+  const stats = meetingStats(state.matches, ownerId(state), right.steam_id);
+  if (!stats.games) return null;
+  return h('div', { class: 'meet-grid' },
+    h('section', { class: 'meet-card' },
+      h('header', null, h('h4', { class: 'caps' }, t('meetingsMaps')), h('small', { class: 'muted' }, t('meetingsLocal'))),
+      h('ul', null, stats.maps.slice(0, 6).map(row => h('li', { key: row.map },
+        h('span', { class: 'ellipsis' }, row.map), recordBar(row.wins, row.losses))))),
+    stats.commanders.length ? h('section', { class: 'meet-card' },
+      h('header', null, h('h4', { class: 'caps' }, t('meetingsPicks'))),
+      h('ul', null, stats.commanders.slice(0, 6).map(pick => h('li', { key: pick.slug },
+        h('span', { class: 'ellipsis' }, commanderLabel(state, pick.slug)),
+        h('span', { class: 'muted num' }, t('meetingsPickLine', { count: pick.count, wins: pick.wins })))))) : null);
+}
+
+/** The player's own note about the match: shown, added and edited in place. */
+function noteBlock(state, match) {
+  const ui = state.matchesUi;
+  const edit = draft => {
+    store.merge('matchesUi', { noteEdit: match.match_id, noteDraft: draft });
+    setTimeout(() => document.querySelector('.match-note-input')?.focus(), 30);
+  };
+  const close = () => store.merge('matchesUi', { noteEdit: null });
+  if (ui.noteEdit === match.match_id) {
+    return h('form', {
+      class: 'match-note is-editing', key: 'note-edit',
+      onSubmit(event) { event.preventDefault(); saveNote(match.match_id, ui.noteDraft || ''); },
+    },
+    icon('note'),
+    h('div', { class: 'match-note-field' },
+      h('input', {
+        class: 'match-note-input', type: 'text', maxlength: '500', value: ui.noteDraft || '',
+        placeholder: t('notePlaceholder'), 'aria-label': t('noteTitle'),
+        onInput: event => store.merge('matchesUi', { noteDraft: event.target.value }),
+        onKeydown(event) { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); } },
+      }),
+      h('small', { class: 'muted' }, t('noteHint'))),
+    h('div', { class: 'match-note-actions' },
+      button({ label: t('save'), variant: 'primary', size: 'sm', type: 'submit' }),
+      button({ label: t('cancel'), variant: 'ghost', size: 'sm', onClick: close })));
+  }
+  if (!match.note) {
+    return h('button', { type: 'button', class: 'match-note-add', key: 'note-add', onClick: () => edit('') },
+      icon('note', 'icon-sm'), h('span', null, t('noteAdd')));
+  }
+  return h('div', { class: 'match-note', key: 'note' },
+    icon('note'),
+    h('p', { class: 'match-note-text' }, match.note),
+    h('div', { class: 'match-note-actions' },
+      button({ label: t('noteEdit'), variant: 'ghost', size: 'sm', onClick: () => edit(match.note) }),
+      iconButton({ icon: 'close', label: t('noteDelete'), onClick: () => saveNote(match.match_id, '') })));
 }
 
 function participantsTab(state, players) {
@@ -277,10 +462,14 @@ function detailPane(state, ctx, match) {
             h('span', null, icon('clock', 'icon-sm'), dateLong(date) + ' · ' + time(date)),
             h('span', null, icon('map', 'icon-sm'), match.map || 'Forts'))),
         h('div', { class: 'match-hero-actions' },
-          button({ label: t('openAnalysis'), icon: 'activity', size: 'sm', onClick: () => ctx.router.go('replay', match.file) }),
+          button({ label: t('watchInForts'), icon: 'play', size: 'sm', kbd: 'W', onClick: () => watchReplay({ matchId: match.match_id }) }),
+          button({ label: t('openAnalysis'), icon: 'activity', size: 'sm', kbd: 'Enter', disabled: !match.file, onClick: () => ctx.router.go('replay', match.file) }),
           button({ label: t('refreshRatings'), icon: 'refresh', size: 'sm', busy, onClick: () => loadMatchSteam(true) }))),
       notices.length ? h('div', { class: 'notices' }, notices) : null,
+      noteBlock(state, match),
       h('div', { class: 'duel' }, fighter(state, match, left), h('div', { class: 'duel-vs', 'aria-hidden': 'true' }, 'VS'), fighter(state, match, right)),
+      // The main findings of the replay right here, without opening the full analysis.
+      matchInsights(state, match),
       h('div', { class: 'tabs' },
         h('div', { class: 'tab-list', role: 'tablist' }, tabs.map(item => h('button', {
           type: 'button', role: 'tab', id: 'tab-' + item.id, key: item.id, class: { tab: true, 'is-active': item.id === tab },
@@ -307,6 +496,16 @@ export function matchesView(state, ctx) {
   return h('div', { class: ['matches', { 'has-route-id': !!state.route.id }] },
     listPane(state, ctx, filtered, match?.match_id),
     detailPane(state, ctx, match));
+}
+
+/** Enter opens the analysis of the selected match, W plays it in Forts. */
+export function matchAction(state, ctx, action) {
+  const match = selectedMatch(state);
+  if (!match) return false;
+  if (action === 'analysis' && match.file) ctx.router.go('replay', match.file);
+  else if (action === 'watch') watchReplay({ matchId: match.match_id });
+  else return false;
+  return true;
 }
 
 /** Keyboard navigation through the visible list (J/K or arrows). */

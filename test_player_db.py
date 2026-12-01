@@ -1,5 +1,6 @@
 import struct
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -169,6 +170,45 @@ class PlayerDBTests(unittest.TestCase):
             analysis = db.analysis(key)
             self.assertEqual(analysis['players'][1]['form'], 'usual')
             self.assertEqual(db.find_key(dossier['matches'][0]['file']), key)
+            db.close()
+
+    def test_slow_replay_is_skipped_for_the_session_instead_of_retried_every_scan(self):
+        from subprocess import TimeoutExpired
+        calls = []
+
+        def slow(path):
+            calls.append(path)
+            raise TimeoutExpired('fwr', 90)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / '44_Forts v1.39.0_Hillfort_20261101_120000_0_r1.fwr'
+            path.write_bytes(b'x' * 64)
+            db = PlayerDB(folder, folders=lambda: [folder], analyse=slow, database=':memory:',
+                          clock=lambda: time.time() + 3600)
+            with patch('player_db.ready_for_analysis', return_value=True):
+                db.scan_once()
+                db.scan_once()
+            self.assertEqual(len(calls), 1)
+            self.assertFalse(db.status['scanning'])
+            self.assertEqual(db.db.execute('SELECT COUNT(*) FROM failed').fetchone()[0], 0)
+            db.close()
+
+    def test_style_and_map_commanders_come_from_every_analysed_duel(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db = PlayerDB(folder, owner=lambda: A, analyse=lambda path: fwr_info(), database=':memory:')
+            for day in range(4):
+                path = Path(folder) / f'44_Forts v1.39.0_Hillfort_202611{day + 1:02d}_120000_0_r1.fwr'
+                path.write_bytes(b'x' * 64)
+                db.add_analysis(PlayerDB.key(path, 64), path)
+            style = db.style(B)
+            self.assertEqual(style['games'], 4)
+            self.assertEqual(style['commanders'], [['commander-cf-phantom', 4, 4]])
+            self.assertEqual(style['builds'][0][0], 'machinegun')
+            self.assertEqual(db.dossier(B)['style'], style)
+            for name in ('Hillfort', 'Hillfort 1v1', 'hillfort'):
+                meta = db.map_commanders(name)
+                self.assertEqual(meta['games'], 4, name)
+            self.assertEqual(meta['commanders'], [['commander-ee-marksman', 4, 0], ['commander-cf-phantom', 4, 4]])
+            self.assertEqual(db.map_commanders('Siege')['games'], 0)
             db.close()
 
     def test_solo_games_are_skipped(self):

@@ -3,8 +3,9 @@
 import { createStore } from '../lib/store.js';
 import { api } from '../lib/api.js';
 import { t, setLanguage, getLanguage } from '../lib/i18n.js';
-import { sortMatches, boardKey, pair, validSteamId } from '../domain/matches.js';
+import { sortMatches, boardKey, pair, validSteamId, isDeveloper } from '../domain/matches.js';
 import { VIEWS, routeHash } from '../lib/router.js';
+import { stableBody } from '../domain/sync.js';
 
 const POLL_MS = 1500;
 const FULL_SYNC_MS = 30000;
@@ -25,7 +26,7 @@ export const store = createStore({
   encounters: {},
   radar: { status: 'checking', enabled: true, players: [], top: [], events: [] },
   lobbies: { status: 'checking', lobbies: [], favorites: [] },
-  matchesUi: { query: '', season: '', result: '', opponent: '', limit: 80, tab: 'summary' },
+  matchesUi: { query: '', season: '', result: '', opponent: '', map: '', commander: '', tier: '', period: '', moreFilters: false, limit: 80, tab: 'summary', noteEdit: null, noteDraft: '' },
   overviewUi: { season: null },
   radarUi: { tier: '', query: '', limit: 60, refreshing: false },
   casual: { revision: null, games: [], loaded: false },
@@ -33,16 +34,22 @@ export const store = createStore({
   dossiers: {},
   replays: {},
   replayChartUi: {},
-  liveUi: { view: 'auto' },
-  dossierUi: { scope: 'auto', limit: 40 },
-  casualUi: { mode: '', days: 0, limit: 40 },
-  lobbyUi: { tab: 'recruiting', query: '', noPassword: false, favoritesOnly: false, sort: 'new', busy: false, expanded: {} },
+  dossierUi: { scope: 'auto', limit: 40, noteEdit: null, noteDraft: '' },
+  liveUi: { allRows: false },
+  mapMeta: {},
+  casualUi: { mode: '', days: 0, player: '', map: '', query: '', restarts: false, mateSort: 'games', rivalSort: 'games', mapsAll: false, limit: 40 },
+  lobbyUi: { tab: 'recruiting', query: '', noPassword: false, favoritesOnly: false, knownOnly: false, mode: '', sort: 'new', busy: false, expanded: {} },
   ui: { dialog: null, menu: false, toasts: [], dragging: false, palette: { query: '', index: 0 }, importing: 0, accountInput: '', accountError: '' },
   settings: null,
 });
 
 let lastFullSync = 0;
 let lastStateBody = '';
+let lastStableBody = '';
+let lastAppliedAt = 0;
+// Time-based labels catch up at least every QUIET_REFRESH_MS (see domain/sync.js).
+const QUIET_REFRESH_MS = 10000;
+const HIDDEN_POLL_MS = 8000;
 let polling = false;
 let welcomed = false;
 let lobbyNoticeSeen = null;
@@ -100,6 +107,24 @@ export function toast(text, { tone = 'info', action = null, timeout = 5000 } = {
   if (timeout) setTimeout(() => dismissToast(id), timeout);
 }
 
+/**
+ * Open a replay in Forts. `target` is { matchId } or { key }; Next looks the file up
+ * itself. When Forts is already open the toast offers to restart it into the replay.
+ */
+export async function watchReplay(target, restart = false) {
+  try {
+    const result = await api('/api/replay/watch', { match_id: target.matchId, key: target.key, restart }, { timeout: 30000 });
+    toast(t('replayStarting', { file: result.file }), { tone: 'success', timeout: 8000 });
+  } catch (error) {
+    if (error?.status === 409) {
+      toast(t('replayFortsOpen'), { tone: 'accent', timeout: 15000,
+        action: { label: t('restartForts'), run: () => watchReplay(target, true) } });
+      return;
+    }
+    failure(error, 'requestFailed');
+  }
+}
+
 export function dismissToast(id) {
   store.merge('ui', ui => ({ toasts: ui.toasts.filter(item => item.id !== id) }));
 }
@@ -136,15 +161,14 @@ export function applyState(next) {
   let newMatch = null;
   if (matches) {
     patch.matches = sortMatches(matches);
-    patch.encounters = {};
+    // Encounter results are keyed by the archive revision, so they stay valid until the archive changes.
     const first = patch.matches[0]?.match_id;
     if (oldFirst && first && first !== oldFirst) newMatch = first;
   }
   if (radar) patch.radar = radar;
   const phase = app.live_match?.phase;
-  if (phase !== before.app.live_match?.phase && ['select', 'finished'].includes(phase)) {
-    patch.liveUi = { view: 'auto' };
-  }
+  // Only a real change seen by this window counts, not the first state after start.
+  const matched = before.loaded && phase === 'select' && before.app.live_match?.phase !== 'select' && app.live_match?.ranked;
   if (lobbies) {
     patch.lobbies = lobbies;
     announceLobbies(lobbies);
@@ -156,7 +180,11 @@ export function applyState(next) {
   }
 
   const state = store.get();
+  if (matched) openLiveOnMatch(state);
   followLive(state);
+  // Faces of the players searching for ranked are shown in the top bar.
+  const queue = state.app.ranked_queue?.players;
+  if (queue?.length) loadProfiles(queue.slice(0, 3).map(player => player.steam_id));
   if (app.casual_status && app.casual_status.revision !== state.casual.revision) loadCasual();
   if (oldOwner !== ownerId(state) || oldSeason !== state.app.active_season) {
     store.set({ ownerBoard: null });
@@ -171,6 +199,24 @@ export function applyState(next) {
 
 /* ---------- Live match and lobby games ---------- */
 
+let lastInputAt = 0;
+/** Called on every click, key press and scroll: the app does not take the screen while you use it. */
+export function noteUserInput() { lastInputAt = Date.now(); }
+const INPUT_QUIET_MS = 20000;
+
+/**
+ * An opponent was found. While you are in Forts the app sits untouched, so the
+ * match screen opens by itself; if you are reading something, a toast offers it.
+ */
+function openLiveOnMatch(state) {
+  if (state.route.view === 'live' || state.ui.dialog || Date.now() - lastInputAt < INPUT_QUIET_MS) return;
+  const back = location.hash || '#/overview';
+  location.hash = '#/live';
+  liveSeen = state.app.live_match?.opponent?.steam_id || null;
+  const dev = isDeveloper(state.app.live_match?.opponent?.steam_id);
+  toast(t(dev ? 'liveOpenedDevToast' : 'liveOpenedToast'), { tone: 'accent', timeout: 12000, action: { label: t('goBack'), href: back } });
+}
+
 function followLive(state) {
   const live = state.app.live_match;
   const id = live?.opponent?.steam_id || null;
@@ -182,7 +228,7 @@ function followLive(state) {
   liveSeen = id;
   if (state.route.view !== 'live') {
     const name = liveNameOf(state, live, id) || t('liveNameUnavailable');
-    toast(t('liveFoundToast', { name }), { tone: 'accent', timeout: 15000, action: { label: t('open'), href: '#/live' } });
+    toast(t(isDeveloper(id) ? 'liveFoundDevToast' : 'liveFoundToast', { name }), { tone: 'accent', timeout: 15000, action: { label: t('open'), href: '#/live' } });
   }
 }
 
@@ -201,6 +247,19 @@ export async function loadCasual() {
 }
 
 /* ---------- Player dossiers and replay analysis ---------- */
+
+/** Commanders picked (and won with) on one map across the analysed duels. */
+export async function loadMapMeta(map) {
+  const cached = store.get().mapMeta[map];
+  if (!map || (cached && (cached.loading || Date.now() - (cached.at || 0) < 300000))) return;
+  store.merge('mapMeta', { [map]: { ...(cached || {}), loading: true } });
+  try {
+    const data = await api('/api/map-meta?map=' + encodeURIComponent(map));
+    store.merge('mapMeta', { [map]: { data, at: Date.now(), loading: false } });
+  } catch {
+    store.merge('mapMeta', { [map]: { at: Date.now(), loading: false } });
+  }
+}
 
 export async function loadDossier(id, force = false) {
   const cached = store.get().dossiers[id];
@@ -286,10 +345,16 @@ export async function sync(force = false) {
     const response = await api('/api/state?' + query, undefined, { raw: true });
     const body = await response.text();
     if (!response.ok) throw new Error(body);
-    // Most polls return exactly the previous answer; skip the render then.
+    // Most polls return exactly the previous answer, or the same answer with fresh
+    // timestamps; skip the render then (a few times a second on a weak PC adds up).
     if (body === lastStateBody && store.get().connection === 'ok') return;
     lastStateBody = body;
     const next = JSON.parse(body);
+    const stable = stableBody(next);
+    if (!force && stable === lastStableBody && store.get().connection === 'ok'
+        && Date.now() - lastAppliedAt < QUIET_REFRESH_MS) return;
+    lastStableBody = stable;
+    lastAppliedAt = Date.now();
     if (next.matches) lastFullSync = Date.now();
     applyState(next);
   } catch {
@@ -306,8 +371,16 @@ export function startPolling() {
   const loop = async () => {
     if (store.get().connection === 'stopped') return;
     await sync();
-    setTimeout(loop, POLL_MS);
+    // A hidden window still polls (the server stops after a few minutes without a client), only slower.
+    setTimeout(loop, document.hidden ? HIDDEN_POLL_MS : POLL_MS);
   };
+  // The live phase timer counts seconds; nothing else on screen needs a 1 s tick.
+  setInterval(() => {
+    const state = store.get();
+    if (!document.hidden && state.route.view === 'live' && ['queue', 'select', 'loading', 'playing'].includes(state.app.live_match?.phase)) {
+      store.set({ tick: Date.now() });
+    }
+  }, 1000);
   loop();
   window.addEventListener('focus', () => sync(true));
   window.addEventListener('blur', () => sync());
@@ -404,7 +477,12 @@ export async function loadProfiles(ids) {
         if (data.profiles?.[id]) found[id] = data.profiles[id];
       } catch { /* a missing avatar is not worth a toast */ }
       if (found[id]?.status === 'ok') profileRetryAt.delete(id);
-      else profileRetryAt.set(id, Date.now() + 1000 * (found[id]?.retry_in || 120));
+      else {
+        // Ask again by itself: the window no longer re-renders on every poll to trigger it.
+        const delay = 1000 * (found[id]?.retry_in || 120);
+        profileRetryAt.set(id, Date.now() + delay);
+        setTimeout(() => loadProfiles([id]), delay + 50);
+      }
     }));
     mergeProfiles(found);
   }
@@ -442,6 +520,44 @@ export async function setRemoteLanguage(language) {
     applyState(await api('/api/language', { language }));
   } catch (error) {
     failure(error);
+  }
+}
+
+/** Every archive filter off. */
+export const CLEAR_FILTERS = Object.freeze({ query: '', season: '', result: '', opponent: '', map: '', commander: '', tier: '', period: '' });
+
+/** Save your note about a player (an empty note removes it). */
+export async function savePlayerNote(steamId, note) {
+  try {
+    const result = await api('/api/player-note', { steam_id: steamId, note });
+    const notes = { ...(store.get().app.player_notes || {}) };
+    if (result.note) notes[steamId] = result.note;
+    else delete notes[steamId];
+    store.merge('app', { player_notes: notes });
+    store.merge('dossierUi', { noteEdit: null });
+    toast(t(result.note ? 'noteSaved' : 'noteRemoved'), { tone: 'success' });
+    sync(true);
+    return true;
+  } catch (error) {
+    failure(error);
+    return false;
+  }
+}
+
+/** Save the note for an archived match (an empty note removes it). */
+export async function saveNote(matchId, note) {
+  try {
+    const result = await api('/api/match-note', { match_id: matchId, note });
+    // Show it at once; the next state sync brings the same note from the archive.
+    store.set({ matches: store.get().matches.map(match => match.match_id !== matchId ? match
+      : result.note ? { ...match, note: result.note } : (({ note: _, ...rest }) => rest)(match)) });
+    store.merge('matchesUi', { noteEdit: null });
+    toast(t(result.note ? 'noteSaved' : 'noteRemoved'), { tone: 'success' });
+    sync(true);
+    return true;
+  } catch (error) {
+    failure(error);
+    return false;
   }
 }
 
@@ -567,7 +683,7 @@ export function addFiles(fileList, router) {
     }
     if (last) {
       await sync(true);
-      store.merge('matchesUi', { query: '', season: '', result: '', opponent: '' });
+      store.merge('matchesUi', CLEAR_FILTERS);
       router?.go('matches', last);
     }
   })();
@@ -580,6 +696,19 @@ export async function setRadarEnabled(enabled) {
   store.set({ radar: { ...before, enabled, status: enabled ? 'checking' : 'disabled' } });
   try {
     applyState(await api('/api/radar', { enabled, notify: !!before.notify }));
+  } catch (error) {
+    store.set({ radar: before });
+    failure(error);
+  }
+}
+
+/** Windows notifications about strong players (the same switch as in the settings). */
+export async function setRadarNotify(notify) {
+  const before = store.get().radar;
+  store.set({ radar: { ...before, notify } });
+  try {
+    applyState(await api('/api/radar', { enabled: before.enabled !== false, notify }));
+    toast(t(notify ? 'radarNotifyOn' : 'radarNotifyOff'), { tone: 'success' });
   } catch (error) {
     store.set({ radar: before });
     failure(error);
@@ -666,6 +795,12 @@ export async function restartGame() {
 
 export const forgetLastLobby = () => lobbyCall('/api/lobbies/settings', { forget_last: true });
 export const toggleFavorite = id => lobbyCall('/api/lobbies/settings', { favorite: id });
+
+/** Star a room's host: their rooms come first, and a new one can be announced. */
+export async function toggleFavoriteHost(id, name, starred) {
+  const result = await lobbyCall('/api/lobbies/settings', { favorite_host: id });
+  if (result) toast(t(starred ? 'hostStarred' : 'hostUnstarred', { name: name || t('player') }), { tone: 'success' });
+}
 export const setLobbyNotify = value => lobbyCall('/api/lobbies/settings', { notify: value });
 export const lobbyScenario = mode => lobbyCall('/api/lobbies/demo', { mode });
 
@@ -749,7 +884,12 @@ export async function installUpdate() {
   try {
     // The service downloads, verifies the SHA-256, swaps the EXE and restarts Next.
     await api('/api/update', {}, { timeout: 180000 });
-  } catch {
+  } catch (error) {
+    if (error?.status === 409) {
+      // An earlier attempt is still downloading on a slow line; it restarts Next when done.
+      store.merge('settings', { updateMessage: error.message || t('updateDownloading') });
+      return;
+    }
     store.merge('settings', { updateBusy: false, updateMessage: t('updateInstallFailed') });
     store.merge('update', { busy: false, error: t('updateInstallFailed') });
   }

@@ -56,9 +56,11 @@ cd forts-replay && go build -trimpath -ldflags "-s -w" -o ../fwr/fwr.exe ./cmd/f
 py -3.13 build_exe.py
 ```
 
-Сборка в два шага (PyInstaller собирает службу, csc из Windows собирает оболочку и встраивает в неё службу и WebView2). Результат: `Matchroom Next v0.14.0.exe` и контрольная сумма SHA-256.
+Сборка в два шага (PyInstaller собирает службу, csc из Windows собирает оболочку и встраивает в неё службу и WebView2). Результат: `Matchroom Next vX.Y.Z.exe` и контрольная сумма SHA-256.
 
-При выпуске следующей версии: обновить версии в desktop_app.py и build_exe.py, собрать EXE и опубликовать релиз с тегом vX.Y и файлами Matchroom.Next.vX.Y.exe и Matchroom.Next.vX.Y.sha256.txt. В файл контрольной суммы запиши SHA-256 EXE. GitHub должен показывать SHA-256 файла; без него обновление будет отклонено.
+Версия записана в одном месте — `version.py`; служба, имя EXE, тег релиза и версия файла оболочки берутся оттуда. Тесты (`py -m unittest discover -p "test_*.py"` и `node --test "web/tests/*.test.js"`) запускаются на GitHub Actions при каждом push.
+
+При выпуске следующей версии: поменять `VERSION` в version.py, собрать EXE и опубликовать релиз с тегом vX.Y и файлами Matchroom.Next.vX.Y.exe и Matchroom.Next.vX.Y.sha256.txt. В файл контрольной суммы запиши SHA-256 EXE. GitHub должен показывать SHA-256 файла; без него обновление будет отклонено.
 
 ## Ограничения данных
 

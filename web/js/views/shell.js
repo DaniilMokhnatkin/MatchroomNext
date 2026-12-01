@@ -15,9 +15,10 @@ import { radarView, radarHeadline } from './radar.js';
 import { lobbiesView } from './lobbies.js';
 import { liveView, liveHeadline, liveActive } from './live.js';
 import { casualView, casualHeadline } from './casual.js';
-import { playerView, playerHeadline } from './player.js';
+import { playerView, playerHeadline, isOwnProfile } from './player.js';
 import { replayView, replayHeadline } from './replay.js';
 import { dialogs } from './dialogs.js';
+import { devBadge } from './common.js';
 
 export const NAV = [
   { id: 'overview', icon: 'overview', key: '1' },
@@ -27,6 +28,9 @@ export const NAV = [
   { id: 'radar', icon: 'radar', key: '5' },
   { id: 'lobbies', icon: 'lobbies', key: '6' },
 ];
+
+// Your own profile: the dossier of the account Next follows.
+const PROFILE = { id: 'me', icon: 'user', key: '7' };
 
 function navDot(state, id) {
   if (id === 'live') return liveActive(state) ? 'accent' : null;
@@ -43,11 +47,12 @@ function rail(state, ctx) {
   return h('nav', { class: 'rail', 'aria-label': t('navigation') },
     h('a', { class: 'rail-brand', href: routeHash('overview'), 'aria-label': 'Matchroom Next' },
       h('img', { src: '/forts_icon.png', alt: '', width: '30', height: '30' })),
-    h('div', { class: 'rail-items' }, NAV.map(item => {
-      const active = view === item.id;
+    h('div', { class: 'rail-items' }, [...NAV, ...(ownerId(state) ? [PROFILE] : [])].map(item => {
+      const own = item.id === 'me';
+      const active = own ? view === 'player' && isOwnProfile(state) : view === item.id && !(view === 'player');
       const dot = navDot(state, item.id);
       return h('a', {
-        key: item.id, class: ['rail-item', { 'is-active': active }], href: routeHash(item.id),
+        key: item.id, class: ['rail-item', { 'is-active': active }], href: own ? routeHash('player', ownerId(state)) : routeHash(item.id),
         'aria-current': active ? 'page' : null, title: t(item.id) + ' (' + item.key + ')',
       },
       icon(item.icon),
@@ -69,36 +74,53 @@ function titleFor(state) {
   if (view === 'matches') return { title: t('matches'), sub: state.loaded ? t('archiveCount', { count: state.matches.length }) : '' };
   if (view === 'radar') return { title: t('radar'), sub: radarHeadline(state).title };
   if (view === 'live') return { title: t('live'), sub: liveHeadline(state).title };
-  if (view === 'player') return { title: t('dossier'), sub: playerHeadline(state) };
+  if (view === 'player') return { title: t(isOwnProfile(state) ? 'myProfile' : 'dossier'), sub: playerHeadline(state) };
   if (view === 'replay') return { title: t('replayAnalysis'), sub: replayHeadline(state) };
   if (view === 'casual') return { title: t('casual'), sub: state.casual.loaded ? casualHeadline(state) : '' };
   const status = { ok: 'lobbyLive', manual: 'lobbyManual', stale: 'lobbyStale', error: 'lobbyError', paused: 'lobbyPaused' }[state.lobbies.status] || 'lobbyChecking';
   return { title: t('lobbies'), sub: t(status) };
 }
 
+const queueName = (player, state) => nameOf(player.steam_id, state) || player.name || 'Steam ' + player.steam_id.slice(-6);
+const queueAvatar = (player, state, size) => avatar({ name: queueName(player, state), src: state.profiles[player.steam_id]?.avatar, size });
+
 function queueChip(values, checked) {
-  const content = [
+  const counter = [
     h('span', { class: 'status-dot', 'aria-hidden': 'true' }),
     h('span', { class: 'num' }, values.queue === null ? '—' : number(values.queue) + (values.truncated ? '+' : '')),
     h('span', { class: 'live-chip-label' }, t('queueLabel')),
   ];
-  const classes = ['live-chip', { 'is-unknown': values.queue === null }];
   if (!values.players) {
-    return h('span', { class: classes, 'data-tone': 'accent', title: t('queueHint') + (checked ? '\n' + checked : '') }, content);
+    return h('span', { class: ['live-chip', { 'is-unknown': values.queue === null }], 'data-tone': 'accent',
+      title: t('queueHint') + (checked ? '\n' + checked : '') }, counter);
   }
   const state = store.get();
+  const players = values.players;
+  const others = Math.max(0, (values.queue ?? players.length) - 1);
+  // Who is searching is the point of the chip: faces and the first name are always visible.
+  const content = players.length ? [
+    h('span', { class: 'queue-faces', 'aria-hidden': 'true' }, players.slice(0, 3).map(player => queueAvatar(player, state, '2xs'))),
+    h('span', { class: 'queue-lead' }, queueName(players[0], state)),
+    others ? h('span', { class: 'queue-more' }, '+' + number(others)) : null,
+    h('span', { class: 'live-chip-label' }, t(others ? 'queueLabel' : 'queueLabelOne')),
+  ] : counter;
+  const summary = players.length
+    ? t('queueSummary', { names: players.slice(0, 3).map(player => queueName(player, state)).join(', ') })
+      + (others > 2 ? ' ' + t('queueSummaryMore', { n: number(others - 2) }) : '')
+    : t('queueListEmpty');
   const close = event => event.currentTarget.closest('details')?.removeAttribute('open');
-  const rows = values.players.map(player => h('a', { class: 'menu-item queue-player', href: routeHash('player', player.steam_id), onClick: close },
+  const rows = players.map(player => h('a', { class: 'menu-item queue-player', href: routeHash('player', player.steam_id), onClick: close },
+    queueAvatar(player, state, 'sm'),
     h('span', { class: 'menu-item-text' },
-      h('span', { class: 'ellipsis' }, nameOf(player.steam_id, state) || player.name || 'Steam ' + player.steam_id.slice(-6)),
+      h('span', { class: 'queue-player-name' }, h('span', { class: 'ellipsis' }, queueName(player, state)), devBadge(player.steam_id, { compact: true })),
       player.map ? h('small', { class: 'muted ellipsis' }, player.map) : null),
     player.score !== null && player.score !== undefined ? h('span', { class: 'num muted' }, number(player.score)) : null));
   return h('details', {
     class: 'hint hint-end queue-menu', 'data-keep-open': '',
-    onToggle: event => { if (event.currentTarget.open) loadProfiles(values.players.map(player => player.steam_id)); },
+    onToggle: event => { if (event.currentTarget.open) loadProfiles(players.map(player => player.steam_id)); },
   },
-    h('summary', { class: classes, 'data-tone': 'accent', 'aria-label': t('queueListTitle'),
-      title: t('queueListHint') + (checked ? '\n' + checked : '') }, content),
+    h('summary', { class: ['live-chip', { 'is-empty': !players.length }], 'data-tone': 'accent', 'aria-label': summary,
+      title: summary + '\n' + t('queueListHint') + (checked ? '\n' + checked : '') }, content),
     h('div', { class: 'hint-pop queue-pop', role: 'group', 'aria-label': t('queueListTitle') },
       h('span', { class: 'caps menu-caption' }, t('queueListTitle')),
       rows.length ? rows : h('p', { class: 'muted queue-empty' }, t('queueListEmpty'))));
@@ -108,7 +130,14 @@ function statusChips(state) {
   const data = state.app.game_activity || {};
   const values = activityValues(data, Date.now(), state.app.ranked_queue);
   const checked = data.checked_at ? t('checkedAt', { time: time(new Date(typeof data.checked_at === 'number' ? data.checked_at * 1000 : data.checked_at)) }) : '';
+  const live = liveHeadline(state);
   return h('div', { class: 'topbar-status' },
+    // A running ranked game is one chip that leads to its screen (hidden on that screen).
+    live.active && state.route.view !== 'live'
+      ? h('a', { class: 'live-chip live-match-chip', href: routeHash('live'), 'data-tone': 'accent', title: t('openLiveMatch') },
+        h('span', { class: 'status-dot live-beacon', 'aria-hidden': 'true' }),
+        h('span', { class: 'live-match-text' }, live.name ? t('liveVs', { name: live.name }) : live.title))
+      : null,
     h('span', { class: ['live-chip', { 'is-unknown': values.online === null }], 'data-tone': 'win', title: t('onlineHint') + (checked ? '\n' + checked : '') },
       h('span', { class: 'status-dot', 'aria-hidden': 'true' }),
       h('span', { class: 'num' }, values.online === null ? '—' : number(values.online)),
@@ -216,11 +245,6 @@ function banners(state) {
         update.busy ? null : button({ label: t(update.error ? 'retry' : 'updateNow'), variant: 'primary', size: 'sm', onClick: installUpdate }),
         update.busy ? null : button({ label: t('later'), variant: 'ghost', size: 'sm', onClick: dismissUpdate }))));
   }
-  const live = liveHeadline(state);
-  if (live.active && live.name && state.route.view !== 'live') {
-    list.push(h('a', { class: 'banner banner-live', key: 'live', href: routeHash('live') },
-      icon('swords', 'icon-sm'), h('span', null, live.title), h('span', { class: 'banner-action' }, t('open'))));
-  }
   if (state.connection === 'lost') {
     list.push(h('div', { class: 'banner banner-error', role: 'alert', key: 'conn' },
       icon('alert', 'icon-sm'), h('span', null, t('connectionLost'))));
@@ -234,7 +258,9 @@ function toasts(state) {
     state.ui.toasts.map(item => h('div', { key: String(item.id), class: ['toast', 'toast-' + item.tone] },
       icon(glyph[item.tone] || 'info'),
       h('span', { class: 'toast-text' }, item.text),
-      item.action ? h('a', { class: 'toast-action', href: item.action.href, onClick: () => dismissToast(item.id) }, item.action.label) : null,
+      item.action?.run
+        ? h('button', { type: 'button', class: 'toast-action', onClick: () => { dismissToast(item.id); item.action.run(); } }, item.action.label)
+        : item.action ? h('a', { class: 'toast-action', href: item.action.href, onClick: () => dismissToast(item.id) }, item.action.label) : null,
       h('button', { type: 'button', class: 'toast-close', 'aria-label': t('close'), onClick: () => dismissToast(item.id) }, icon('close', 'icon-sm')))));
 }
 

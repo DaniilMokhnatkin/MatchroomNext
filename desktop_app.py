@@ -13,7 +13,7 @@ import time
 import webbrowser
 from urllib.request import Request, urlopen
 
-APP_VERSION = 'next-0.14.3'
+from version import APP_VERSION  # noqa: E402  (the one version source)
 AUTOSTART_NAME = 'FortsMatchroomNext'
 
 
@@ -87,6 +87,22 @@ def app_directory():
     return Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent
 
 
+def setup_logging(path):
+    """UTF-8 log capped at 4 x 1 MB, including errors raised in background threads."""
+    from logging.handlers import RotatingFileHandler
+    handler = RotatingFileHandler(path, maxBytes=1024 * 1024, backupCount=3, encoding='utf-8', delay=True)
+    handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(threadName)s %(message)s'))
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.addHandler(handler)
+
+    def thread_failed(args):
+        if args.exc_type is not SystemExit:
+            logging.error('Unhandled error in thread %s', getattr(args.thread, 'name', '?'),
+                          exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+    threading.excepthook = thread_failed
+
+
 def run(files=(), my_id=None, data_dir=None, no_browser=False, no_tray=False,
         installer_path=None, app_version=APP_VERSION, use_browser=False, shell=False, parent_pid=None):
     from match_history import History
@@ -94,8 +110,7 @@ def run(files=(), my_id=None, data_dir=None, no_browser=False, no_tray=False,
     import app_window
     directory = Path(data_dir) if data_dir else app_directory() / 'MatchroomNextData'
     directory.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(filename=directory / 'matchroom.log', level=logging.INFO,
-                        format='%(asctime)s %(levelname)s %(message)s')
+    setup_logging(directory / 'matchroom.log')
     mutex = None
     statefile = directory / 'session.json'
     if os.name == 'nt':
@@ -195,6 +210,8 @@ def run(files=(), my_id=None, data_dir=None, no_browser=False, no_tray=False,
             autostart_getter=lambda: autostart_enabled(executable),
             autostart_setter=lambda value: set_autostart(value, executable),
             window_mode=window_mode, update_parent_pid=parent_pid,
+            # The shell swaps its EXE for the verified download once this service has stopped.
+            update_handoff=(lambda staged, digest: print(f'UPDATE {staged}\t{digest}', flush=True)) if shell else None,
             on_window_state=lambda rect: app_window.save_placement(directory, rect))
         url = f'http://127.0.0.1:{server.server_port}/'
         temporary = statefile.with_suffix('.tmp')

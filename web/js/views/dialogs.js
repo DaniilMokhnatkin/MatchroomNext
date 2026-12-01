@@ -144,9 +144,11 @@ function quitDialog() {
 
 export const SHORTCUTS = [
   [['Ctrl', 'K'], 'shortcutPalette'],
-  [['1', '–', '6'], 'shortcutViews'],
+  [['1', '–', '7'], 'shortcutViews'],
   [['/'], 'shortcutSearch'],
   [['J', 'K'], 'shortcutStep'],
+  [['Enter'], 'shortcutOpenAnalysis'],
+  [['W'], 'shortcutWatch'],
   [['R'], 'shortcutRefresh'],
   [['?'], 'shortcutHelp'],
   [['Esc'], 'shortcutClose'],
@@ -175,6 +177,7 @@ export function paletteItems(state, ctx) {
     { id: 'go-casual', group: 'groupNavigate', icon: 'trophy', label: t('casual'), keys: ['4'], run: () => ctx.router.go('casual') },
     { id: 'go-radar', group: 'groupNavigate', icon: 'radar', label: t('radar'), keys: ['5'], run: () => ctx.router.go('radar') },
     { id: 'go-lobbies', group: 'groupNavigate', icon: 'lobbies', label: t('lobbies'), keys: ['6'], run: () => ctx.router.go('lobbies') },
+    ...(own ? [{ id: 'go-me', group: 'groupNavigate', icon: 'user', label: t('myProfile'), keys: ['7'], run: () => ctx.router.go('player', own) }] : []),
     { id: 'add-replay', group: 'groupActions', icon: 'upload', label: t('addReplay'), run: () => ctx.pickFiles() },
     { id: 'refresh-rating', group: 'groupActions', icon: 'refresh', label: t('refreshRating'), run: () => loadOwner(true) },
     { id: 'refresh-radar', group: 'groupActions', icon: 'radar', label: t('refreshRadar'), run: refreshRadar },

@@ -5,6 +5,7 @@
 
 .dossier-hero { display: grid; grid-template-columns: auto minmax(220px, 1fr) minmax(0, 2.2fr); align-items: center; gap: var(--sp-5); padding: var(--sp-5) var(--sp-6); }
 .dossier-id { display: grid; gap: 2px; min-width: 0; }
+.dossier-name { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
 .dossier-id h2 { margin: 0; font: 600 var(--text-2xl)/1.15 var(--font-display); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dossier-id p { margin: 0; font-size: var(--text-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dossier-links { display: flex; gap: var(--sp-4); margin-top: var(--sp-1); font-size: var(--text-sm); }
@@ -18,10 +19,42 @@
 .kpi-row-8 .stat { padding: var(--sp-3) var(--sp-4); }
 .kpi-row-8 .stat-label { text-transform: none; letter-spacing: 0; white-space: normal; }
 
+.profile-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(280px, 1fr); gap: var(--sp-5); align-items: start; }
+.profile-seasons th[scope="row"] { font-weight: 600; white-space: nowrap; }
+@media (max-width: 1100px) { .profile-grid { grid-template-columns: 1fr; } }
 .dossier-grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(240px, 1fr) minmax(240px, 1fr); gap: var(--sp-5); align-items: start; }
 .opponent-list { display: grid; gap: 2px; }
 .opponent-row { display: flex; align-items: center; gap: var(--sp-2); padding: 6px var(--sp-2); border-radius: var(--radius-sm); color: var(--fg-1); text-decoration: none; font-size: var(--text-sm); min-width: 0; }
-.opponent-row:hover { background: var(--bg-3); }
+.opponent-row:hover { background: var(--hover); }
+
+/* Match insights: why the game went that way */
+.insights { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: var(--sp-5) var(--sp-8); }
+.insights-sub { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px var(--sp-2); margin-bottom: var(--sp-3); font-size: var(--text-sm); }
+.factor-list { display: grid; gap: var(--sp-4); }
+.factor { display: grid; gap: 6px; }
+.factor-head { display: flex; justify-content: space-between; gap: var(--sp-3); font-size: var(--text-sm); }
+.factor-name { color: var(--fg-1); font-weight: 600; }
+.factor-verdict { font-weight: 600; white-space: nowrap; }
+.factor[data-tone="win"] .factor-verdict { color: var(--win); }
+.factor[data-tone="loss"] .factor-verdict { color: var(--loss); }
+.factor-values { display: grid; grid-template-columns: 64px minmax(0, 1fr) 64px; align-items: center; gap: var(--sp-3); font-size: var(--text-sm); }
+.factor-values .num:last-child { text-align: right; color: var(--fg-3); }
+.factor-bar { position: relative; height: 6px; border-radius: var(--radius-pill); background: var(--team-2-muted); overflow: hidden; }
+.factor-bar::before { content: ""; position: absolute; inset: 0 auto 0 0; width: calc(var(--share) * 100%); background: var(--team-1-muted); }
+.insights-despite, .insights-upset, .insights-turn { display: flex; align-items: center; gap: var(--sp-2); margin-top: var(--sp-4); color: var(--fg-2); font-size: var(--text-sm); }
+.insights-upset { color: var(--accent); }
+.insights-turn { margin-top: var(--sp-3); }
+.timeline { display: grid; gap: 2px; }
+.timeline-row { display: grid; grid-template-columns: 44px 10px minmax(0, 1fr); align-items: center; gap: var(--sp-3); padding: 5px 0; font-size: var(--text-sm); }
+.timeline-row time { color: var(--fg-3); text-align: right; }
+.timeline-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--fg-4); }
+.timeline-row[data-who="you"] .timeline-dot { background: var(--team-1); box-shadow: 0 0 0 3px var(--info-soft); }
+.timeline-row[data-who="them"] .timeline-dot { background: var(--team-2); box-shadow: 0 0 0 3px var(--loss-soft); }
+.norm-list { display: grid; gap: var(--sp-2); }
+.norm-note { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: baseline; gap: var(--sp-3); font-size: var(--text-sm); }
+.norm-note[data-tone="win"] .num { color: var(--win); }
+.norm-note[data-tone="loss"] .num { color: var(--loss); }
+@media (max-width: 1000px) { .insights { grid-template-columns: 1fr; } }
 
 /* Tables of per-game numbers */
 .table-scroll { overflow-x: auto; }
@@ -132,3 +165,31 @@
   .analysis .panel-title { flex-direction: column; align-items: flex-start; gap: var(--sp-1); }
   .analysis .panel-caption { white-space: normal; }
 }
+
+/* Dossier: badges, your note, style, meetings */
+.dossier-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0 2px; }
+.dossier-note { grid-column: 1 / -1; display: grid; }
+.dossier-note .match-note { box-shadow: none; }
+.style-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--sp-5); }
+.style-grid.is-single { grid-template-columns: minmax(0, 1fr); }
+.build-list { display: grid; gap: var(--sp-3); }
+.build-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px var(--sp-3); align-items: center; font-size: var(--text-sm); }
+.build-list .meter { grid-column: 1 / -1; }
+.meetings-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3) var(--sp-6); margin-bottom: var(--sp-4); }
+.meetings-score { display: inline-flex; align-items: baseline; gap: var(--sp-2); font: 600 var(--text-2xl)/1 var(--font-display); }
+.meetings-score .caps { font-family: var(--font-ui); }
+.meetings-casual { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.meetings-list-head { margin: var(--sp-2) 0 var(--sp-2); color: var(--fg-3); }
+.meetings-list { display: grid; gap: 2px; }
+.meetings-row {
+  display: grid; grid-template-columns: 92px minmax(0, 1fr) auto 48px; gap: var(--sp-3); align-items: center;
+  padding: 7px var(--sp-2); border-radius: var(--radius-sm); color: inherit; text-decoration: none; font-size: var(--text-sm);
+}
+.meetings-row:hover { background: var(--hover); }
+.meetings-row > .num:last-child { text-align: right; font-weight: 600; }
+.expect-note {
+  display: flex; align-items: flex-start; gap: var(--sp-2); margin-bottom: var(--sp-4); padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--accent-line); border-radius: var(--radius-sm); background: var(--accent-softer); color: var(--fg-1); font-size: var(--text-sm);
+}
+.expect-note .icon { flex: none; margin-top: 2px; color: var(--accent); }
+@media (max-width: 760px) { .style-grid { grid-template-columns: 1fr; } }

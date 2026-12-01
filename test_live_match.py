@@ -406,6 +406,81 @@ class LiveSourcesTests(unittest.TestCase):
             self.assertEqual(service.book.get('cccccccccccccccc'), JOINER)
             service.close()
 
+    def test_rejected_attempt_does_not_leave_its_opponent_on_the_next_match(self):
+        """Forts found a match, rejected it (ping) and found another one: show the new opponent."""
+        FIRST, SECOND = '76561197960265911', '76561197960265922'
+
+        class History:
+            owner_steam_id = SELF
+
+            def live_record(self):
+                return None
+
+        rows = {'lobbies': [{'id': '1001', 'owner_id': SELF, 'ranked': True, 'players': 2,
+                             'tokens': ['dddddddddddddddd', 'aaaaaaaaaaaaaaaa'], 'map': 'Hillfort'}]}
+
+        class Lobbies:
+            def snapshot(self):
+                return rows
+
+            def refresh(self):
+                pass
+
+        first_attempt = ('Logged into Steam as Northwind (76561197960265901)\r\nEntering RankedMatchScreen\r\n'
+                         'Creating Host: nameVisibility: 1, enableChat: 1\r\n'
+                         'Setting lobby 1001 game server 1\r\nRandomly selecting map Hillfort for 1v1 match\r\n')
+        with tempfile.TemporaryDirectory() as folder:
+            service, log = self._service(folder, first_attempt, History(), Lobbies())
+            service.book.learn('aaaaaaaaaaaaaaaa', FIRST)
+            service.book.learn('bbbbbbbbbbbbbbbb', SECOND)
+            service.tick()
+            self.assertEqual(service.snapshot()['opponent']['steam_id'], FIRST)
+            # Rejected; the old room is still in the lobby list while Forts hosts a new one.
+            with open(log, 'ab') as stream:
+                stream.write(('rejecting match: excessive ping, 412ms\r\nCreating Host: nameVisibility: 1, enableChat: 1\r\n')
+                             .encode('utf-16-le'))
+            service.tick()
+            self.assertIsNone(service.snapshot()['opponent'])
+            rows['lobbies'].append({'id': '1002', 'owner_id': SELF, 'ranked': True, 'players': 2,
+                                    'tokens': ['dddddddddddddddd', 'bbbbbbbbbbbbbbbb'], 'map': 'Siege'})
+            with open(log, 'ab') as stream:
+                stream.write('Setting lobby 1002 game server 2\r\nRandomly selecting map Siege for 1v1 match\r\n'
+                             .encode('utf-16-le'))
+            service.tick()
+            self.assertEqual(service.snapshot()['opponent']['steam_id'], SECOND)
+            service.close()
+
+    def test_replay_header_corrects_a_wrong_guess_from_commander_select(self):
+        WRONG = '76561197960265933'
+
+        class History:
+            owner_steam_id = SELF
+            record = None
+
+            def live_record(self):
+                return self.record
+
+        history = History()
+        launched = '\r\n'.join(HOST_LOG.splitlines()[:10]) + '\r\n'
+        with tempfile.TemporaryDirectory() as folder:
+            service, log = self._service(folder, launched, history)
+            service.tick()
+            with service.lock:
+                service.opponent = {'steam_id': WRONG, 'token': 'cccccccccccccccc', 'source': 'lobby_timing',
+                                    'confidence': 'probable', 'name': 'Someone else', 'found_at': 1000.0}
+            with open(log, 'ab') as stream:
+                stream.write(('All ranked players ready, starting game\r\n'
+                              '4918.559: LaunchGame, show cursors 0, lock teams 1, force start 0, joining 0\r\n')
+                             .encode('utf-16-le'))
+            history.record = {'live_discovered_at': 1000.0, 'players': [
+                {'steam_id': SELF, 'side': 1, 'role': 'self'},
+                {'steam_id': JOINER, 'side': 2, 'role': 'opponent', 'name': 'Real Rival'}]}
+            service.tick()
+            opponent = service.snapshot()['opponent']
+            self.assertEqual((opponent['steam_id'], opponent['source'], opponent['name']), (JOINER, 'replay', 'Real Rival'))
+            self.assertEqual(service.book.get('cccccccccccccccc'), JOINER)
+            service.close()
+
     def test_only_uploads_written_while_watching_reach_the_history(self):
         calls = []
 

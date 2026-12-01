@@ -109,13 +109,22 @@ class Gate:
         self.next_slot = 0.0
         self.blocked_until = 0.0
         self.failures = 0
+        self.foreground_at = -1e9
 
-    def wait_turn(self) -> bool:
-        """Block until a request may go out; False when paused or the queue is too deep."""
+    def wait_turn(self, background=False) -> bool:
+        """Block until a request may go out; False when paused or the queue is too deep.
+
+        Background work (the radar's presence checks) gives way while the window is
+        asking for profiles, so avatars on screen are not stuck behind it.
+        """
         with self.lock:
             now = time.monotonic()
             if now < self.blocked_until:
                 return False
+            if background and (now - self.foreground_at < 15 or self.next_slot > now):
+                return False
+            if not background:
+                self.foreground_at = now
             slot = max(now, self.next_slot)
             if slot - now > self.max_wait:
                 return False
@@ -148,6 +157,11 @@ class Gate:
 
     def blocked_for(self) -> float:
         return max(0.0, self.blocked_until - time.monotonic())
+
+    def queue_delay(self) -> float:
+        """Seconds until a new request would get its turn."""
+        with self.lock:
+            return max(0.0, self.next_slot - time.monotonic())
 
 
 # One gate for steamcommunity.com profile pages (the strictest limit), one for the API host.

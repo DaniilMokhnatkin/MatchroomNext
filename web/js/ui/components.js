@@ -45,9 +45,9 @@ export function picture({ src, className = '', alt = '' }) {
   return h('img', { class: className, src, alt, onError() { brokenImages.add(src); this.remove(); } });
 }
 
-export function avatar({ name, src, size = 'md', tone = '' }) {
+export function avatar({ name, src, size = 'md', tone = '', dev = false }) {
   const usable = src && !brokenImages.has(src);
-  return h('span', { class: ['avatar', 'avatar-' + size, tone ? 'avatar-' + tone : ''], 'aria-hidden': 'true' },
+  return h('span', { class: ['avatar', 'avatar-' + size, tone ? 'avatar-' + tone : '', { 'avatar-dev': dev }], 'aria-hidden': 'true' },
     usable ? h('img', {
       src, alt: '', referrerpolicy: 'no-referrer', loading: 'lazy',
       onError() { brokenImages.add(src); this.remove(); },

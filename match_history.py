@@ -11,7 +11,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from ranked_scores import counters_advance, result_counters
-from ranking_seasons import current_season, season_end_date
+from ranking_seasons import board_unknown_message, current_season, leaderboard_name, season_end_date
 
 RANKED_REPLAY_PATTERN = re.compile(r'^(?P<season>[1-9][0-9]{0,2})_', re.IGNORECASE)
 RATING_CONFIRMATION_SECONDS = 30 * 60
@@ -28,6 +28,8 @@ STAKE_LEAD_SECONDS = 5 * 60
 FINAL_UPLOAD_GRACE_SECONDS = 10
 RATING_CALCULATION_VERSION = 4
 RATING_UNVERIFIED = 'Steam не подтвердил изменение очков за этот матч.'
+# A score read later than this after the game started is not the game's starting point.
+LIVE_BASELINE_WINDOW_SECONDS = 10 * 60
 
 
 def ranked_season(filename: str) -> int | None:
@@ -48,25 +50,74 @@ def _file_hash(path: Path) -> str:
     return digest.hexdigest()
 
 
+COMMANDER_LINE = re.compile(r'Team([12]) commander:\s*(commander-[a-z0-9-]+)?\s*$', re.I)
+SAVED_LINE = re.compile(r'Replay saved as replays/([^/\\]+\.fwr)\s*$', re.I)
+MAX_COMMANDER_LOG = 32 * 1024 * 1024
+
+
+class CommanderLog:
+    """Commander picks per saved replay, read incrementally from a Forts log.
+
+    log.txt grows during every game; only the new complete lines are decoded.
+    A rewritten file (Forts starts a new log each launch) is read from the start.
+    """
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._reset(None)
+
+    def _reset(self, identity):
+        self.identity, self.offset, self.encoding = identity, 0, None
+        self.chosen, self.matches = {}, {}
+
+    def update(self) -> bool:
+        """Read what was appended; True when a new game's commanders were found."""
+        stat = self.path.stat()
+        identity = getattr(stat, 'st_birthtime_ns', None) or stat.st_ctime_ns
+        if identity != self.identity or stat.st_size < self.offset:
+            self._reset(identity)
+        if stat.st_size == self.offset or (self.offset == 0 and stat.st_size > MAX_COMMANDER_LOG):
+            return False
+        with open(self.path, 'rb') as stream:
+            stream.seek(self.offset)
+            data = stream.read(stat.st_size - self.offset)
+        if self.encoding is None:
+            # Forts writes UTF-16 LE with a BOM; older copied logs may be UTF-8.
+            for bom, encoding in ((b'\xff\xfe', 'utf-16-le'), (b'\xfe\xff', 'utf-16-be'), (b'\xef\xbb\xbf', 'utf-8')):
+                if data.startswith(bom):
+                    self.encoding, data = encoding, data[len(bom):]
+                    self.offset += len(bom)
+                    break
+            else:
+                self.encoding = 'utf-8'
+        newline = '\n'.encode(self.encoding)
+        end = data.rfind(newline)
+        while end > 0 and len(newline) == 2 and end % 2:
+            end = data.rfind(newline, 0, end)
+        if end < 0:
+            return False
+        chunk = data[:end + len(newline)]
+        self.offset += len(chunk)
+        found = False
+        for line in chunk.decode(self.encoding, errors='replace').splitlines():
+            side = COMMANDER_LINE.search(line)
+            if side:
+                self.chosen[side[1]] = side[2] or ''
+                continue
+            saved = SAVED_LINE.search(line)
+            if saved:
+                if len(self.chosen) == 2 and any(self.chosen.values()):
+                    self.matches[saved[1].casefold()] = {k: v for k, v in self.chosen.items() if v}
+                    found = True
+                self.chosen = {}
+        return found
+
+
 def _commanders_from_log(path: Path) -> dict[str, dict[str, str]]:
     """Read commander choices recorded alongside the exact saved replay name."""
-    matches = {}
-    chosen = {}
-    contents = path.read_bytes()
-    # Forts writes log.txt as UTF-16 LE with a BOM on Windows. Older copied
-    # logs may be UTF-8, so keep that format as a fallback.
-    encoding = 'utf-16' if contents.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
-    for line in contents.decode(encoding, errors='replace').splitlines():
-        side = re.search(r'Team([12]) commander:\s*(commander-[a-z0-9-]+)?\s*$', line, re.I)
-        if side:
-            chosen[side[1]] = side[2] or ''
-            continue
-        saved = re.search(r'Replay saved as replays/([^/\\]+\.fwr)\s*$', line, re.I)
-        if saved:
-            if len(chosen) == 2 and any(chosen.values()):
-                matches[saved[1].casefold()] = {side: slug for side, slug in chosen.items() if slug}
-            chosen = {}
-    return matches
+    reader = CommanderLog(path)
+    reader.update()
+    return reader.matches
 
 
 def _match_identity(record: dict, content_key: str) -> str:
@@ -118,6 +169,9 @@ def discover_replays():
 
 
 class History:
+    # Parsed archive cache; see _parsed_archive (start-up already reads it).
+    _archive = None
+
     def __init__(self, directory: Path, folders=None):
         from replay_files import file_played_at_ns
         directory.mkdir(parents=True, exist_ok=True)
@@ -126,6 +180,12 @@ class History:
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.execute('CREATE TABLE IF NOT EXISTS matches (id TEXT PRIMARY KEY, date TEXT NOT NULL, data TEXT NOT NULL)')
         self.db.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        # Replays already imported as they are now (size and time): start-up no longer re-reads the archive.
+        self.db.execute('CREATE TABLE IF NOT EXISTS imported_files (source TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER)')
+        # The player's own notes about a match ("rushed the mines"), searchable in the archive.
+        self.db.execute('CREATE TABLE IF NOT EXISTS match_notes (match_id TEXT PRIMARY KEY, note TEXT NOT NULL, updated_at REAL NOT NULL)')
+        # The player's notes about other players ("rushes mines, keep flak ready").
+        self.db.execute('CREATE TABLE IF NOT EXISTS player_notes (steam_id TEXT PRIMARY KEY, note TEXT NOT NULL, updated_at REAL NOT NULL)')
         self.db.execute('''CREATE TABLE IF NOT EXISTS ranking_snapshots (
             season INTEGER NOT NULL, steam_id TEXT NOT NULL, observed_at REAL NOT NULL,
             rank INTEGER, score INTEGER, total INTEGER,
@@ -265,9 +325,12 @@ class History:
         self.seen = {}
         self.pending = {}
         self.header_seen = set()
+        self.imported = {source: (size, mtime) for source, size, mtime
+                         in self.db.execute('SELECT source,size,mtime_ns FROM imported_files')}
         self.known_profiles = {}
-        self.log_seen = {}
-        self.log_commanders = {}
+        self.log_readers = {}
+        # (commander picks known, history revision) at the last pass over the archive.
+        self.commander_sync = None
         self.rating_status = {'last_checked': None, 'status': 'waiting', 'message': None}
         self.rating_thread = None
         self.rating_wake = threading.Event()
@@ -313,23 +376,19 @@ class History:
         with self.lock:
             existing = self.db.execute('SELECT data FROM matches WHERE id=?', (match_id,)).fetchone()
             if not existing and file_hash:
-                for raw, in self.db.execute('SELECT data FROM matches'):
-                    candidate = json.loads(raw)
-                    if candidate.get('file_hash') == file_hash:
-                        existing = (raw,)
-                        match_id = candidate['match_id']
-                        parsed['match_id'] = match_id
-                        break
+                candidate = self._parsed_archive()[2].get(file_hash)
+                if candidate:
+                    existing = (json.dumps(candidate, ensure_ascii=True),)
+                    match_id = candidate['match_id']
+                    parsed['match_id'] = match_id
             # A manually renamed copy may no longer carry its original timestamp.
             # In that case the header fingerprint is still safe for de-duplication.
             if not existing and not date:
-                for raw, in self.db.execute('SELECT data FROM matches'):
-                    candidate = json.loads(raw)
-                    if candidate.get('content_key') == content_key:
-                        existing = (raw,)
-                        match_id = candidate['match_id']
-                        parsed['match_id'] = match_id
-                        break
+                candidate = self._parsed_archive()[3].get(content_key)
+                if candidate:
+                    existing = (json.dumps(candidate, ensure_ascii=True),)
+                    match_id = candidate['match_id']
+                    parsed['match_id'] = match_id
             if existing:
                 saved = json.loads(existing[0])
                 changed = False
@@ -455,7 +514,7 @@ class History:
                           _file_hash(path), stat.st_mtime_ns,
                           started_at=_replay_started_at(path, path.name))
         if result[1]:
-            self.log_seen.pop(str(path.parent.parent / 'log.txt'), None)
+            self.commander_sync = None
         return result
 
     def live_record(self):
@@ -463,13 +522,38 @@ class History:
         with self.lock:
             return dict(self.latest_live) if self.latest_live else None
 
+    def _parsed_archive(self):
+        """(records newest first, owner ids, records by file hash and content key).
+
+        Every caller used to json-parse the whole table: on each UI poll, every
+        second after a casual game and once per replay at start-up. All writes go
+        through this one connection, so its change counter tells when to rebuild.
+        Callers hold self.lock and must not modify the records.
+        """
+        key = self.db.total_changes
+        if self._archive is None or self._archive[0] != key:
+            records = [json.loads(row[0]) for row in self.db.execute('SELECT data FROM matches')]
+            records.sort(key=lambda record: (record.get('played_at_ns') or
+                                             int((_match_epoch(record.get('date', '')) or 0) * 1_000_000_000),
+                                             record.get('date') or '',
+                                             record.get('imported_at') or 0), reverse=True)
+            owners = {self._match_owner_id(record) for record in records}
+            by_hash = {r['file_hash']: r for r in reversed(records) if r.get('file_hash')}
+            by_content = {r['content_key']: r for r in reversed(records) if r.get('content_key')}
+            self._archive = (key, records, owners, by_hash, by_content)
+        return self._archive[1:]
+
     def matches(self):
         with self.lock:
-            matches = [json.loads(row[0]) for row in self.db.execute('SELECT data FROM matches')]
-        return sorted(matches, key=lambda record: (record.get('played_at_ns') or
-                                                    int((_match_epoch(record.get('date', '')) or 0) * 1_000_000_000),
-                                                    record.get('date') or '',
-                                                    record.get('imported_at') or 0), reverse=True)
+            records = self._parsed_archive()[0]
+            return [dict(record) for record in records]
+
+    def replay_path(self, match_id):
+        """The replay file of an archived match, if it is still on disk."""
+        with self.lock:
+            row = self.db.execute('SELECT data FROM matches WHERE id=?', (str(match_id),)).fetchone()
+        source = json.loads(row[0]).get('source') if row else None
+        return Path(source) if source and Path(source).is_file() else None
 
     def active_season(self):
         return current_season()
@@ -524,6 +608,7 @@ class History:
                    'owner_mode': self.owner_mode, 'accounts': self.accounts(),
                    'hidden_accounts': self.hidden_accounts(),
                    'active_season': active_season,
+                   'season_board_known': leaderboard_name(active_season) is not None,
                    'season_end': season_end_date(active_season).isoformat(),
                    'owner_last_rating': last_owner_rating,
                    'owner_rank_gap': owner_rank_gap,
@@ -531,8 +616,43 @@ class History:
                        "SELECT value FROM settings WHERE key='onboarding_complete'"
                    ).fetchone())}
             if str(since) != str(self.revision):
-                out['matches'] = [self._with_historical_ranks(record) for record in self.matches()]
+                notes = dict(self.db.execute('SELECT match_id, note FROM match_notes'))
+                out['matches'] = [self._with_historical_ranks(record, notes.get(record.get('match_id'), ''))
+                                  for record in self.matches()]
+                out['player_notes'] = dict(self.db.execute('SELECT steam_id, note FROM player_notes'))
             return out
+
+    def set_player_note(self, steam_id, note):
+        """Save the player's note about someone; an empty note removes it."""
+        if not self._valid_owner_id(steam_id) or not isinstance(note, str):
+            raise ValueError('Некорректная заметка об игроке.')
+        note = ' '.join(note.split())[:self.NOTE_LIMIT]
+        with self.lock:
+            if note:
+                self.db.execute('INSERT OR REPLACE INTO player_notes VALUES (?,?,?)', (steam_id, note, time.time()))
+            else:
+                self.db.execute('DELETE FROM player_notes WHERE steam_id=?', (steam_id,))
+            self.db.commit()
+            self.revision += 1
+        return note
+
+    NOTE_LIMIT = 500
+
+    def set_note(self, match_id, note):
+        """Save the player's note for an archived match; an empty note removes it."""
+        if not isinstance(match_id, str) or not isinstance(note, str):
+            raise ValueError('Некорректная заметка.')
+        note = ' '.join(note.split())[:self.NOTE_LIMIT]
+        with self.lock:
+            if not self.db.execute('SELECT 1 FROM matches WHERE id=?', (match_id,)).fetchone():
+                raise ValueError('Матч не найден в архиве.')
+            if note:
+                self.db.execute('INSERT OR REPLACE INTO match_notes VALUES (?,?,?)', (match_id, note, time.time()))
+            else:
+                self.db.execute('DELETE FROM match_notes WHERE match_id=?', (match_id,))
+            self.db.commit()
+            self.revision += 1
+        return note
 
     @staticmethod
     def _valid_owner_id(value):
@@ -577,11 +697,11 @@ class History:
             return set()
 
     def _latest_match_owner_id(self):
-        rows = self.db.execute('SELECT data FROM matches').fetchall()
-        if not rows:
+        archived = self._parsed_archive()[0]
+        if not archived:
             return ''
         hidden = self._hidden_ids()
-        records = sorted((json.loads(row[0]) for row in rows), key=_game_start, reverse=True)
+        records = sorted(archived, key=_game_start, reverse=True)
         fallback = ''
         for record in records:
             owner = self._match_owner_id(record)
@@ -623,7 +743,7 @@ class History:
 
     def accounts(self):
         with self.lock:
-            ids = {self._match_owner_id(record) for record in self.matches()}
+            ids = set(self._parsed_archive()[1])
             ids.update(self._owner_id_from_folders([folder]) for folder in self.config.get('folders', []))
             saved = self.db.execute("SELECT value FROM settings WHERE key='known_accounts'").fetchone()
             if saved:
@@ -722,10 +842,12 @@ class History:
             self.revision += 1
         return self.language
 
-    def _with_historical_ranks(self, record):
+    def _with_historical_ranks(self, record, note=''):
         stamp = (record.get('replay_started_at') or record.get('match_epoch')
                  or _match_epoch(record.get('date', '')))
         result = dict(record)
+        if note:
+            result['note'] = note
         found = {}
         season = int(record.get('season') or 0)
         match_id = record.get('match_id')
@@ -870,7 +992,7 @@ class History:
                     or (status != 'confirmed' and started >= horizon)}
         if not open_ids:
             return
-        records = [json.loads(raw) for raw, in self.db.execute('SELECT data FROM matches')]
+        records = self._parsed_archive()[0]
         games = sorted((r for r in records if r.get('season') == season
                         and self._match_owner_id(r) == steam_id and _game_start(r)), key=_game_start)
         results = self._resolve_game_ratings(season, steam_id, games, changes)
@@ -1028,6 +1150,8 @@ class History:
                                        if status == 'ok' and entry.get('points_to_overtake') is not None
                                        else None),
                 'checked_at': checked_at,
+                # Scores at places 1/10/20/50/100, for the overview's goals.
+                'milestones': {int(rank): int(points) for rank, points in (entry.get('milestones') or {}).items()},
             }
             if status not in ('ok', 'top'):
                 gap['status'] = 'unavailable'
@@ -1043,7 +1167,7 @@ class History:
     def _capture_ratings(self):
         """Refresh ranks for the owner and participants in the latest match."""
         with self.lock:
-            rows = [json.loads(raw) for (raw,) in self.db.execute('SELECT data FROM matches')]
+            rows = list(self._parsed_archive()[0])
             active_season = self.active_season()
         if rows:
             latest = max(rows, key=lambda row: (row.get('played_at_ns') or 0,
@@ -1055,6 +1179,10 @@ class History:
         if self.owner_steam_id:
             ids = sorted(set(ids) | {self.owner_steam_id})
         if not ids:
+            return
+        if leaderboard_name(active_season) is None:
+            with self.lock:
+                self.rating_status.update(status='unavailable', message=board_unknown_message(active_season))
             return
         with self.lock:
             self.rating_status.update(status='checking', message=None)
@@ -1123,17 +1251,27 @@ class History:
                     self._queue_finished_match_rating(match_id, record)
                     continue
                 newer = any(
-                    other_id != match_id and
-                    float(json.loads(other_raw).get('live_discovered_at') or 0) >
+                    other.get('match_id') != match_id and
+                    float(other.get('live_discovered_at') or 0) >
                     float(record.get('live_discovered_at') or 0)
-                    for other_id, other_raw in self.db.execute('SELECT id,data FROM matches').fetchall())
+                    for other in self._parsed_archive()[0])
                 if newer:
+                    self.live_rating_pending.pop(match_id, None)
+                    continue
+                started = float(record.get('replay_started_at') or record.get('live_discovered_at') or 0)
+                if leaderboard_name(season) is None or (
+                        started and time.time() - started > LIVE_BASELINE_WINDOW_SECONDS):
+                    # Too late (or impossible) to read the score the game started from.
                     self.live_rating_pending.pop(match_id, None)
                     continue
                 self.rating_status.update(status='checking', message='Сохраняем рейтинг участников нового матча…')
             try:
                 result = rankings(season, ids, force=True)
                 if result.get('status') != 'ok' or result.get('paused'):
+                    with self.lock:
+                        self.rating_status.update(
+                            status='paused' if result.get('paused') else 'error',
+                            message=result.get('message') or 'Steam не вернул таблицу рейтинга. Повторим через несколько секунд.')
                     continue
                 checked_at = result.get('checked_at')
                 try:
@@ -1145,7 +1283,9 @@ class History:
                     current_raw = self.db.execute('SELECT data FROM matches WHERE id=?', (match_id,)).fetchone()
                     current_record = json.loads(current_raw[0]) if current_raw else record
                     ended = (current_record.get('played_at_ns') or 0) / 1e9
-                    can_save = current_record.get('outcome') in (None, 'unknown') or (ended and observed_at < ended)
+                    unfinished = current_record.get('outcome') in (None, 'unknown')
+                    can_save = ((unfinished and not (started and observed_at - started > LIVE_BASELINE_WINDOW_SECONDS))
+                                or (not unfinished and ended and observed_at < ended))
                     if can_save:
                         for steam_id in ids:
                             entry = players.get(steam_id) or {}
@@ -1194,6 +1334,9 @@ class History:
         now = time.time()
         for row in pending:
             match_id, season, owner_id, before_rank, before_score, started_at, deadline = row
+            if leaderboard_name(season) is None:
+                self._finish_rating_unavailable(row, board_unknown_message(season))
+                continue
             if now >= deadline:
                 self._finish_rating_unavailable(row, RATING_UNVERIFIED)
                 continue
@@ -1241,7 +1384,7 @@ class History:
         clean = []
         for folder in folders:
             if not isinstance(folder, str) or not folder.strip():
-                raise ValueError('Укажите полный путь к папке реплеев.')
+                raise ValueError('Укажи полный путь к папке реплеев.')
             p = Path(folder).expanduser()
             if not p.is_absolute() or not p.is_dir():
                 raise ValueError(f'Папка не найдена: {folder}')
@@ -1280,19 +1423,18 @@ class History:
         logs = sorted(user_dir.glob('desyncs/**/*Log*.txt')) + [user_dir / 'log.txt']
         commanders = {}
         for log in logs:
+            key = str(log)
+            reader = self.log_readers.get(key)
+            if reader is None:
+                reader = self.log_readers[key] = CommanderLog(log)
             try:
-                stat = log.stat()
-                fingerprint = (stat.st_size, stat.st_mtime_ns)
-                if stat.st_size > 32 * 1024 * 1024:
-                    continue
-                key = str(log)
-                if self.log_seen.get(key) != fingerprint:
-                    self.log_commanders[key] = _commanders_from_log(log)
-                    self.log_seen[key] = fingerprint
-                commanders.update(self.log_commanders[key])
+                reader.update()
             except OSError:
                 continue
-        if not commanders:
+            commanders.update(reader.matches)
+        # The archive is only revisited when a log named a new game or the archive changed.
+        signature = (folder, len(commanders), self.revision)
+        if not commanders or signature == self.commander_sync:
             return
         with self.lock:
             for match_id, raw in self.db.execute('SELECT id, data FROM matches').fetchall():
@@ -1307,6 +1449,7 @@ class History:
                                     (json.dumps(record, ensure_ascii=True), match_id))
                     self.revision += 1
             self.db.commit()
+            self.commander_sync = (folder, len(commanders), self.revision)
 
     def scan_once(self):
         with self.lock:
@@ -1360,6 +1503,10 @@ class History:
                                          started_at=stat.st_ctime)
                     if self.seen.get(key) == fingerprint:
                         continue
+                    if self.imported.get(key) == fingerprint:
+                        # Imported by an earlier run and unchanged since: no hash, no re-read.
+                        self.seen[key] = fingerprint
+                        continue
                     # Wait for the same size/mtime across two scans. A replay may
                     # still be being written when it first appears in the folder.
                     pending = self.pending.get(key)
@@ -1368,10 +1515,18 @@ class History:
                         continue
                     if stat.st_size < 17:
                         continue
+                    from replay_files import _closed_to_writers
+                    if not _closed_to_writers(path):
+                        # Forts is still writing this replay (a pause in the game, not its end).
+                        continue
                     self.import_file(path)
                     after = path.stat()
                     if (after.st_size, after.st_mtime_ns) == fingerprint:
                         self.seen[key] = fingerprint
+                        with self.lock:
+                            self.db.execute('INSERT OR REPLACE INTO imported_files VALUES (?,?,?)', (key, *fingerprint))
+                            self.db.commit()
+                        self.imported[key] = fingerprint
                 except (OSError, ValueError) as exc:
                     # Retry on later scans, including files completed in place.
                     if len(replay_errors) < 5:
@@ -1414,12 +1569,18 @@ class History:
                         self.rating_status.update(status='paused', message='Forts закрыта. Проверка рейтинга приостановлена.')
                     last_regular_check = 0
                     continue
-                refresh_steam_season()
-                self._capture_live_match_ratings()
-                self._capture_finished_match_ratings()
-                if not self.stop_event.is_set() and time.monotonic() - last_regular_check >= 60:
-                    self._capture_ratings()
-                    last_regular_check = time.monotonic()
+                try:
+                    self._capture_live_match_ratings()
+                    refresh_steam_season()
+                    self._capture_finished_match_ratings()
+                    if not self.stop_event.is_set() and time.monotonic() - last_regular_check >= 60:
+                        last_regular_check = time.monotonic()
+                        self._capture_ratings()
+                except Exception as exc:
+                    # One bad record or Steam reply must not stop rating tracking until restart.
+                    logging.exception('Rating tracking failed')
+                    with self.lock:
+                        self.rating_status.update(status='error', message=str(exc) or type(exc).__name__)
         self.rating_thread = threading.Thread(target=collect_ratings, name='rating-history', daemon=True)
         self.rating_wake.set()
         self.rating_thread.start()

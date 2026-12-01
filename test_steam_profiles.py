@@ -55,6 +55,22 @@ class SteamProfileTests(unittest.TestCase):
             fetch.assert_called_once()
         self.assertGreater(self.gate.blocked_for(), 30)
 
+    def test_full_queue_asks_the_window_to_retry_soon_not_in_two_minutes(self):
+        busy = Gate(min_gap=2.5, max_wait=12.0)
+        busy.next_slot = __import__('time').monotonic() + 20  # five profiles already wait their turn
+        with patch('steam_service.community', busy), patch('steam_data.urlopen') as fetch:
+            result = steam_data.profile(OTHER)
+        fetch.assert_not_called()
+        self.assertTrue(result['queued'])
+        self.assertTrue(3 <= result['retry_in'] <= 21)
+
+    def test_radar_presence_checks_give_way_to_profiles_on_screen(self):
+        gate = Gate(min_gap=0)
+        self.assertTrue(gate.wait_turn())                    # the window asked for an avatar
+        self.assertFalse(gate.wait_turn(background=True))    # the radar waits its turn
+        gate.foreground_at -= 30
+        self.assertTrue(gate.wait_turn(background=True))
+
     def test_retry_after_date_is_honoured(self):
         with patch('steam_service.time.time', return_value=0):
             self.assertEqual(self.gate.refused('Thu, 01 Jan 1970 01:00:00 GMT'), 3600)

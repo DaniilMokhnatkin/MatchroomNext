@@ -8,9 +8,11 @@ import { fileURLToPath } from 'node:url';
 
 import {
   perspective, outcome, ratingChange, historicalRating, filterMatches, summarize, opponentStats, mapStats, validSteamId, modeLabel, sortMatches,
+  seasonTable,
 } from '../js/domain/matches.js';
 import { filterLobbies, isWatchable, comparisonCandidate, tabCounts, activitySummary } from '../js/domain/lobbies.js';
 import { activityValues } from '../js/domain/activity.js';
+import { stableBody } from '../js/domain/sync.js';
 import { t, setLanguage, signed } from '../js/lib/i18n.js';
 import { parseHash, routeHash } from '../js/lib/router.js';
 import ru from '../js/i18n/ru.js';
@@ -194,4 +196,23 @@ test('dictionaries match and every key used in code exists', () => {
     }
   }
   assert.deepEqual([...missing], []);
+});
+
+test('own profile lists every ranked season, newest first', () => {
+  const loss = { ...base, match_id: '2', winner_side: 2, outcome: 'loss',
+    rating_change: { steam_id: SELF, status: 'confirmed', delta: -18, before_score: 4326, after_score: 4308 } };
+  const next = { ...base, match_id: '3', season: 44, date: '20261101_120000', file: '44_v1_Test_20261101_120000.fwr' };
+  const rows = seasonTable([next, loss, base], SELF);
+  assert.deepEqual(rows.map(row => row.season), [44, 43]);
+  assert.deepEqual([rows[1].total, rows[1].wins, rows[1].losses, rows[1].deltaSum], [2, 1, 1, 8]);
+  assert.equal(rows[1].winRate, 0.5);
+  assert.equal(rows[0].wins, 1);
+});
+
+test('a poll that only refreshed timestamps is not a change', () => {
+  const a = { revision: '7', game_activity: { online_players: 642, checked_at: 1 }, casual_status: { revision: 3, last_scan: 10 } };
+  const b = { revision: '7', game_activity: { online_players: 642, checked_at: 2 }, casual_status: { revision: 3, last_scan: 12 } };
+  assert.equal(stableBody(a), stableBody(b));
+  assert.notEqual(stableBody(a), stableBody({ ...b, game_activity: { online_players: 650, checked_at: 2 } }));
+  assert.equal(a.game_activity.checked_at, 1);  // the original state is left untouched
 });

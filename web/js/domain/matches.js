@@ -95,14 +95,38 @@ export function modeLabel(match) {
  * Filter by free text, season and result. `nameOf` resolves the current
  * Steam name so a renamed opponent is still found by the new name.
  */
-export function filterMatches(matches, { query = '', season = '', result = '', opponent = '' } = {}, { ownId = '', nameOf = () => '', dateText = () => '' } = {}) {
+const PERIOD_DAYS = { today: 0, week: 7, month: 30 };
+
+/**
+ * The archive filters. `commander` is "own:<slug>" or "opp:<slug>", `tier` is the
+ * opponent's place at the time of the game ("top20", "top50"), `period` is
+ * "today", "week" or "month". The query also searches match notes.
+ */
+export function filterMatches(matches, { query = '', season = '', result = '', opponent = '', map = '', commander = '', tier = '', period = '' } = {},
+  { ownId = '', nameOf = () => '', dateText = () => '', now = Date.now() } = {}) {
   const q = query.trim().toLowerCase();
+  const [whose, slug] = commander ? commander.split(':') : [];
+  const limit = tier === 'top20' ? 20 : tier === 'top50' ? 50 : 0;
+  let since = 0;
+  if (period in PERIOD_DAYS) {
+    const day = new Date(now);
+    day.setHours(0, 0, 0, 0);
+    since = day.getTime() - PERIOD_DAYS[period] * 86400000;
+  }
   return matches.filter(match => {
     if (season && String(match.season) !== String(season)) return false;
     if (result && outcome(match, ownId) !== result) return false;
     if (opponent && !(match.players || []).some(p => p.steam_id === opponent)) return false;
+    if (map && (match.map || '') !== map) return false;
+    if (since && !((dateOf(match)?.getTime() || 0) >= since)) return false;
+    if (slug || limit) {
+      const [own, rival] = pair(match, ownId);
+      if (slug && match.commanders?.[(whose === 'own' ? own : rival)?.side] !== slug) return false;
+      const rank = rival?.steam_id ? match.historical_ranks?.[rival.steam_id]?.rank : null;
+      if (limit && !(rank > 0 && rank <= limit)) return false;
+    }
     if (!q) return true;
-    const haystack = [match.map, match.file, dateText(dateOf(match)),
+    const haystack = [match.map, match.file, match.note, dateText(dateOf(match)),
       ...(match.players || []).flatMap(p => [p.name, p.steam_id, nameOf(p.steam_id)])].join(' ').toLowerCase();
     return haystack.includes(q);
   });
@@ -179,6 +203,18 @@ export function summarize(matches, ownId = '') {
   };
 }
 
+/** One row per ranked season in the archive, newest first: the career view of your own profile. */
+export function seasonTable(matches, ownId = '') {
+  return seasonsOf(matches).map(season => {
+    const games = matches.filter(m => Number(m.season) === season);
+    const stats = summarize(games, ownId);
+    return {
+      season, total: stats.total, wins: stats.wins, losses: stats.losses, draws: stats.draws,
+      winRate: stats.winRate, deltaSum: stats.deltaSum, peak: stats.peak, bestWinStreak: stats.bestWinStreak,
+    };
+  });
+}
+
 /** Head-to-head table against each opponent, most frequent first. */
 export function opponentStats(matches, ownId = '', nameOf = () => '') {
   const rows = new Map();
@@ -225,5 +261,7 @@ export function validSteamId(id) {
   return (value >> 32n) === 0x01100001n && (value & 0xffffffffn) !== 0n;
 }
 
-/** Steam ID of the original Matchroom author, shown with a credit badge. */
-export const ORIGINAL_AUTHOR_ID = '76561198310546409';
+/** Steam ID of the Matchroom author: whoever meets them sees the developer badge. */
+export const DEVELOPER_ID = '76561198310546409';
+export const ORIGINAL_AUTHOR_ID = DEVELOPER_ID;
+export const isDeveloper = id => !!id && String(id) === DEVELOPER_ID;

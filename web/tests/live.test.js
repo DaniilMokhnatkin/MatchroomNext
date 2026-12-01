@@ -88,8 +88,12 @@ import { formatMetric, deviationText, deviationTone, dossierScope, internalSerie
 
 test('analysis metric formatting and scope', () => {
   assert.equal(formatMetric('time', 134), '2:14');
-  assert.equal(formatMetric('ratio', 0.37), '0.37×');
+  // Numbers follow the app language (Russian by default): decimal comma, spaced thousands.
+  assert.equal(formatMetric('ratio', 0.37), '0,37×');
+  assert.equal(formatMetric('ratio', 4.5), '4,5×');
   assert.equal(formatMetric('ratio', 59.6), '60×');
+  assert.equal(formatMetric('dec', 0.3), '0,3');
+  assert.equal(formatMetric('int', 3653).replace(/\s/g, ' '), '3 653');
   assert.equal(formatMetric('int', null), '—');
   assert.equal(deviationText({ pct: -0.183 }), '−18%');
   assert.equal(deviationTone({ verdict: 'above' }), 'win');

@@ -7,6 +7,7 @@ pages are only served for a localhost Host header (DNS-rebinding guard).
 from __future__ import annotations
 
 import json
+import logging
 import re
 import secrets
 import threading
@@ -55,7 +56,7 @@ def _static_path(relative: str) -> Path | None:
 def make_server(initial: list[dict], default_my_id: str | None = None, history=None,
                 app_version='dev', installer_path=None, autostart_getter=None,
                 autostart_setter=None, radar=None, port=0, lobbies=None,
-                window_mode=False, on_window_state=None, notifier=None, update_parent_pid=None,
+                window_mode=False, on_window_state=None, notifier=None, update_parent_pid=None, update_handoff=None,
                 live=None, casual=None, players=None):
     token = secrets.token_urlsafe(32)
     template = (WEB / 'index.html').read_text(encoding='utf-8')
@@ -138,7 +139,7 @@ def make_server(initial: list[dict], default_my_id: str | None = None, history=N
             value['autostart_enabled'] = bool(autostart_getter and autostart_getter())
             value['installer_available'] = bool(installer_path and Path(installer_path).is_file())
             # One-click updates need the portable EXE and its shell to restart it.
-            value['update_install_available'] = bool(value['installer_available'] and update_parent_pid)
+            value['update_install_available'] = bool(value['installer_available'] and update_parent_pid and update_handoff)
             from steam_data import activity
             value['game_activity'] = activity()
             from steam_service import throttle_state
@@ -268,6 +269,8 @@ def make_server(initial: list[dict], default_my_id: str | None = None, history=N
                     self.respond(400, {'error': 'Некорректный Steam ID.'})
                 else:
                     self.respond(200, players.dossier(steam_id))
+            elif route == '/api/map-meta' and players:
+                self.respond(200, players.map_commanders(args.get('map', [''])[0][:80]))
             elif route == '/api/replay-analysis' and players:
                 key = args.get('key', [''])[0]
                 if not key and args.get('file'):
@@ -352,7 +355,8 @@ def make_server(initial: list[dict], default_my_id: str | None = None, history=N
                     elif route == '/api/lobbies/join':
                         result = lobbies.join(body.get('id'))
                     elif route == '/api/lobbies/settings':
-                        result = lobbies.configure(body.get('notify'), body.get('favorite'), body.get('forget_last', False))
+                        result = lobbies.configure(body.get('notify'), body.get('favorite'), body.get('forget_last', False),
+                                                   body.get('favorite_host'))
                     elif route == '/api/lobbies/restart-game' and not getattr(history, 'demo', False):
                         result = lobbies.restart_game()
                     elif route == '/api/lobbies/sound':
@@ -368,11 +372,14 @@ def make_server(initial: list[dict], default_my_id: str | None = None, history=N
                 return
             if route == '/api/update':
                 try:
-                    from update_service import install
-                    result = install(app_version, installer_path, update_parent_pid)
+                    from update_service import UpdateBusy, install
+                    result = install(app_version, installer_path, update_parent_pid, update_handoff)
                     self.respond(200, {'version': result})
                     threading.Thread(target=self.server.shutdown, daemon=True).start()
+                except UpdateBusy:
+                    self.respond(409, {'error': 'Обновление уже скачивается. Next перезапустится сам.'})
                 except Exception:
+                    logging.exception('Update install failed')
                     self.respond(503, {'error': 'Update failed'})
                 return
             if route == '/api/window':
@@ -410,12 +417,51 @@ def make_server(initial: list[dict], default_my_id: str | None = None, history=N
                 except (ValueError, TypeError, AttributeError) as exc:
                     self.respond(400, {'error': str(exc)})
                 return
+            if route == '/api/player-note' and history:
+                try:
+                    body = self.read_json(4096)
+                    note = history.set_player_note(body.get('steam_id'), body.get('note', ''))
+                    self.respond(200, {'ok': True, 'note': note})
+                except (ValueError, TypeError, AttributeError) as exc:
+                    self.respond(400, {'error': str(exc)})
+                return
+            if route == '/api/match-note' and history:
+                try:
+                    body = self.read_json(4096)
+                    note = history.set_note(body.get('match_id'), body.get('note', ''))
+                    self.respond(200, {'ok': True, 'note': note})
+                except (ValueError, TypeError, AttributeError) as exc:
+                    self.respond(400, {'error': str(exc)})
+                return
             if route == '/api/account' and history:
                 try:
                     body = self.read_json(1024)
                     history.select_account(body.get('mode'), body.get('steam_id', ''))
                     self.respond(200, self.state())
                 except (ValueError, TypeError, AttributeError) as exc:
+                    self.respond(400, {'error': str(exc)})
+                return
+            if route == '/api/replay/watch':
+                # The path comes from Next's own archive, never from the request.
+                from forts_launcher import FortsRunning, watch_replay
+                try:
+                    body = self.read_json(1024)
+                    if getattr(history, 'demo', False):
+                        raise ValueError('В демо реплеи не открываются: файлы вымышленные.')
+                    path = None
+                    if body.get('match_id') and history and hasattr(history, 'replay_path'):
+                        path = history.replay_path(str(body['match_id']))
+                    if path is None and body.get('key') and players:
+                        key = str(body['key'])
+                        path = players.replay_path(key) or players.replay_path(players.find_key(key) or '')
+                    if path is None:
+                        raise ValueError('Файл реплея не найден: возможно, его удалили или переместили.')
+                    phase = (live.snapshot() or {}).get('phase') if live else None
+                    self.respond(200, watch_replay(path, restart=body.get('restart') is True,
+                                                   ranked_match=phase in ('queue', 'select', 'loading', 'playing')))
+                except FortsRunning as exc:
+                    self.respond(409, {'error': str(exc), 'running': True})
+                except (ValueError, TypeError, OSError, RuntimeError) as exc:
                     self.respond(400, {'error': str(exc)})
                 return
             if route == '/api/demo-scenario' and getattr(history, 'demo', False):
@@ -476,7 +522,7 @@ def make_server(initial: list[dict], default_my_id: str | None = None, history=N
                 name = args.get('name', ['replay.fwr'])[0][:1024]
                 my_id = args.get('my_id', [default_my_id])[0]
                 if my_id and (not my_id.isascii() or not my_id.isdecimal() or not valid_steam_id(int(my_id))):
-                    raise ReplayError('Введите корректный Steam ID64 (17 цифр).')
+                    raise ReplayError('Введи корректный Steam ID64 (17 цифр).')
                 data = self.rfile.read(size)
                 result = history.add(data, name)[0] if history else parse_replay(data, name, my_id)
                 self.respond(200, result)

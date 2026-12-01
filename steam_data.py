@@ -110,7 +110,7 @@ def _save_profile(steam_id, result):
         logging.warning('Could not save the Steam profile cache.', exc_info=True)
 
 
-def profile(steam_id, force=False):
+def profile(steam_id, force=False, background=False):
     from steam_service import community
     unavailable = {'status': 'unavailable', 'name': None, 'avatar': None}
     with _lock:
@@ -126,9 +126,13 @@ def profile(steam_id, force=False):
             return fallback
         _profile_pending.add(steam_id)
     try:
-        if not community.wait_turn():
+        if not community.wait_turn(background=background):
             retry = math.ceil(community.blocked_for())
-            return dict(fallback, throttled=True, retry_in=retry) if retry else fallback
+            if retry:
+                return dict(fallback, throttled=True, retry_in=retry)
+            # Only the queue is full: the window asks again as soon as a turn is free,
+            # instead of treating the profile as unavailable for two minutes.
+            return dict(fallback, queued=True, retry_in=max(3, math.ceil(community.queue_delay())))
         url = f'https://steamcommunity.com/profiles/{steam_id}/?xml=1'
         with urlopen(Request(url, headers={'User-Agent': 'FortsReplayReader/2.0'}), timeout=8) as response:
             raw = response.read(1024 * 1024 + 1)
@@ -163,6 +167,11 @@ def rankings(season, ids, force=False, leader_id=None, urgent=None):
     key = (season, tuple(sorted(ids)), leader_id)
     if urgent is None:
         urgent = force
+    from ranking_seasons import board_unknown_message, leaderboard_name
+    if leaderboard_name(season) is None:
+        return {'status': 'unavailable', 'reason': 'board_unknown', 'season': season, 'players': {},
+                'message': board_unknown_message(season),
+                'checked_at': datetime.now(timezone.utc).isoformat()}
     if not forts_running():
         cached = _rankings.get(key)
         return (dict(cached[1], game_running=False, paused=True) if cached else
@@ -184,7 +193,7 @@ def rankings(season, ids, force=False, leader_id=None, urgent=None):
                 result = {'status': 'error', 'players': {},
                           'message': 'Steam временно ограничил запросы. Повторим через ' + str(result['retry_in']) + ' с.'}
         except Exception:
-            result = {'status': 'error', 'message': 'Не удалось прочитать рейтинг. Проверьте, что Steam запущен и Forts установлена.', 'players': {}}
+            result = {'status': 'error', 'message': 'Не удалось прочитать рейтинг. Проверь, что Steam запущен и Forts установлена.', 'players': {}}
         result['checked_at'] = datetime.now(timezone.utc).isoformat()
         result['game_running'] = result.get('status') != 'paused'
         if result['status'] == 'ok':

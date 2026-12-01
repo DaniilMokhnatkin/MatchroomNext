@@ -1,17 +1,21 @@
 """Build the portable Next EXE without packaging user data.
 
 Two steps: PyInstaller builds the Python service (a console program so the
-shell can read its output), then the native shell is compiled with the
-service and the WebView2 libraries embedded. The result is one file.
+shell can read its output) as a folder, which is zipped; then the native shell
+is compiled with that zip and the WebView2 libraries embedded. The result is
+one file. The shell unpacks the service once per build into
+MatchroomNextData\runtime, so Python is not unpacked into %TEMP% on every start.
 """
 from pathlib import Path
 import hashlib
 import subprocess
 import sys
+import zipfile
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / 'shell'))
-VERSION = 'v0.14.3'
+sys.path.insert(0, str(ROOT))
+from version import FILE_VERSION, RELEASE_TAG as VERSION  # noqa: E402  (the one version source)
 NAME = f'Matchroom Next {VERSION}'
 SERVICE_NAME = 'MatchroomService'
 # (source, destination inside the bundle). Client tests are not shipped.
@@ -28,7 +32,7 @@ def build_service():
     subprocess.run([sys.executable, str(ROOT / 'lobby_native/build_helper.py')], check=True)
     out = ROOT / 'build_exe' / 'service'
     command = [sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean',
-               '--onefile', '--console', '--name', SERVICE_NAME,
+               '--onedir', '--console', '--name', SERVICE_NAME,
                '--distpath', str(out), '--workpath', str(ROOT / 'build_exe' / 'work'),
                '--specpath', str(ROOT / 'build_exe'),
                '--exclude-module', 'pystray', '--exclude-module', 'PIL', '--exclude-module', 'tkinter',
@@ -43,7 +47,22 @@ def build_service():
         command.extend(['--add-data', str(ROOT / source) + ':' + destination])
     command.append(str(ROOT / 'desktop_app.py'))
     subprocess.run(command, cwd=ROOT, check=True)
-    return out / (SERVICE_NAME + '.exe')
+    folder = out / SERVICE_NAME
+    if not (folder / (SERVICE_NAME + '.exe')).is_file():
+        raise SystemExit('PyInstaller did not produce ' + str(folder / (SERVICE_NAME + '.exe')))
+    return zip_service(folder, ROOT / 'build_exe' / 'service.zip')
+
+
+def zip_service(folder, target):
+    """Zip the service folder with stable order and times, so one build gives one digest."""
+    folder, target = Path(folder), Path(target)
+    files = sorted(p for p in folder.rglob('*') if p.is_file())
+    with zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+        for path in files:
+            info = zipfile.ZipInfo(path.relative_to(folder).as_posix(), date_time=(2020, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, path.read_bytes())
+    return target
 
 
 def main():
@@ -51,7 +70,7 @@ def main():
     import build_shell
     executable = ROOT / 'dist' / (NAME + '.exe')
     executable.parent.mkdir(exist_ok=True)
-    build_shell.build(service, executable)
+    build_shell.build(service, executable, version=FILE_VERSION)
     digest = hashlib.sha256(executable.read_bytes()).hexdigest()
     (executable.parent / (NAME + '.sha256.txt')).write_text(
         digest + '  ' + executable.name + '\n', encoding='utf-8')

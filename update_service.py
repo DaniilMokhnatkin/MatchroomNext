@@ -1,10 +1,10 @@
-import base64
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import subprocess
+import threading
+import time
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -12,6 +12,29 @@ from urllib.parse import urlsplit
 REPOSITORY = 'DaniilMokhnatkin/MatchroomNext'
 API = 'https://api.github.com/repos/' + REPOSITORY + '/releases/latest'
 MAX_SIZE = 100 * 1024 * 1024
+# Only one download may run: a retry used to truncate the file a first attempt was still writing.
+_install_lock = threading.Lock()
+
+
+class UpdateBusy(ValueError):
+    """An earlier install request is still downloading."""
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def remove_stale_downloads(target, keep=None):
+    for leftover in target.parent.glob(target.name + '*.update'):
+        if leftover != keep:
+            try:
+                leftover.unlink()
+            except OSError:
+                pass
 
 
 def version(value):
@@ -69,16 +92,33 @@ def check_without_api(current):
     return {'available': True, 'version': tag, 'url': download + filebase + '.exe', 'digest': digest, 'size': None}
 
 
-def install(current, executable, parent_pid):
-    if os.name != 'nt' or not executable or not parent_pid:
+def install(current, executable, parent_pid, handoff=None):
+    """Download and verify the next release, then hand the file to the shell.
+
+    The Matchroom Next window (the shell EXE) swaps itself for the verified file
+    when the service has stopped, starts the new version and keeps the old EXE
+    as *.previous until the new one reports that it runs.
+    """
+    if os.name != 'nt' or not executable or not parent_pid or handoff is None:
         raise ValueError('Updates require the portable Windows application')
+    if not _install_lock.acquire(blocking=False):
+        raise UpdateBusy('An update is already being downloaded')
+    try:
+        return _install(current, executable, handoff)
+    finally:
+        _install_lock.release()
+
+
+def _install(current, executable, handoff):
     target = Path(executable).resolve()
     if target.suffix.lower() != '.exe' or not target.is_file():
         raise ValueError('Application executable not found')
     release = check(current)
     if not release['available']:
         raise ValueError('Already up to date')
-    staged = target.with_name(target.name + '.update')
+    # A name of its own per attempt; older attempts' files are removed first.
+    staged = target.with_name(f'{target.name}.{os.getpid()}-{time.monotonic_ns()}.update')
+    remove_stale_downloads(target)
     digest = hashlib.sha256()
     try:
         req = Request(release['url'], headers={'User-Agent': 'Matchroom-Next'})
@@ -92,26 +132,11 @@ def install(current, executable, parent_pid):
                 output.write(chunk)
         if total < 1024 or (release['size'] is not None and total != release['size']) or digest.hexdigest() != release['digest']:
             raise ValueError('Update checksum mismatch')
-        # EncodedCommand prevents paths from being interpreted as shell syntax.
-        def quote(value): return "'" + str(value).replace("'", "''") + "'"
-        script = f"""$ErrorActionPreference = 'Stop'
-$target = {quote(target)}
-$staged = {quote(staged)}
-$backup = $target + '.previous'
-try {{
-  Wait-Process -Id {int(parent_pid)} -ErrorAction SilentlyContinue
-  if (Test-Path -LiteralPath $backup) {{ Remove-Item -LiteralPath $backup -Force }}
-  Move-Item -LiteralPath $target -Destination $backup
-  try {{ Move-Item -LiteralPath $staged -Destination $target }} catch {{ Move-Item -LiteralPath $backup -Destination $target; throw }}
-  Start-Process -FilePath $target
-}} catch {{
-  Add-Type -AssemblyName System.Windows.Forms
-  [System.Windows.Forms.MessageBox]::Show('Matchroom Next update failed: ' + $_.Exception.Message)
-}}
-"""
-        encoded = base64.b64encode(script.encode('utf-16le')).decode('ascii')
-        subprocess.Popen(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-                         creationflags=subprocess.CREATE_NO_WINDOW, close_fds=True)
+        # Check what is actually on disk, the file that will replace the application.
+        if staged.stat().st_size != total or file_sha256(staged) != release['digest']:
+            raise ValueError('Update checksum mismatch')
+        # The shell checks the digest again before it swaps the EXE.
+        handoff(staged, release['digest'])
     except Exception:
         staged.unlink(missing_ok=True)
         raise

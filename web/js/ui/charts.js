@@ -1,6 +1,9 @@
 // Lightweight charts: SVG for the shapes, HTML for text so labels never
 // stretch with the container. Hover state lives on the element itself and
 // the data-sig attribute keeps background re-renders from resetting it.
+// Charts are keyed by that signature too: the hover handlers close over the
+// marker and tip they were built with, so a chart whose data changed must be
+// replaced, never patched (patching kept the old nodes but the new handlers).
 import { h, s } from '../lib/dom.js';
 import { number, signed, dateCompact, time } from '../lib/i18n.js';
 import { formatMetric } from '../domain/analysis.js';
@@ -8,7 +11,7 @@ import { formatMetric } from '../domain/analysis.js';
 let gradientSeq = 0;
 
 /** Rating progression; `points` are chronological {id, date, score, delta}. */
-export function ratingChart(points, { onSelect, label, sig = '' } = {}) {
+export function ratingChart(points, { onSelect, label, sig = '', dots = false, peakLabel = '' } = {}) {
   const W = 1000, H = 300;
   const scores = points.map(p => p.score);
   let lo = Math.min(...scores), hi = Math.max(...scores);
@@ -75,7 +78,18 @@ export function ratingChart(points, { onSelect, label, sig = '' } = {}) {
 
   show(selected);
 
-  return h('div', { class: 'chart', 'data-sig': 'rating:' + sig },
+  // Wins and losses as dots on the line (readable up to a few dozen games), and the season peak.
+  const place = index => ({ '--x': (coords[index][0] / W) * 100 + '%', '--y': (coords[index][1] / H) * 100 + '%' });
+  const marks = dots && points.length <= 80 ? points.map((point, index) => h('span', {
+    class: 'chart-dot', 'data-tone': point.delta > 0 ? 'win' : point.delta < 0 ? 'loss' : 'neutral', style: place(index), 'aria-hidden': 'true',
+  })) : [];
+  const peakIndex = scores.indexOf(Math.max(...scores));
+  const peak = peakLabel && points.length >= 3 ? h('span', {
+    class: ['chart-peak', { 'is-right': coords[peakIndex][0] / W > 0.8, 'is-left': coords[peakIndex][0] / W < 0.15 }], style: place(peakIndex), 'aria-hidden': 'true',
+  }, peakLabel + ' ' + number(points[peakIndex].score)) : null;
+  plot.append(...marks, ...(peak ? [peak] : []));
+
+  return h('div', { class: 'chart', key: 'rating:' + sig, 'data-sig': 'rating:' + sig },
     h('div', { class: 'chart-axis chart-axis-y' },
       h('span', { class: 'num' }, number(Math.round(hi - pad))),
       h('span', { class: 'num' }, number(Math.round(lo + pad)))),
@@ -83,6 +97,28 @@ export function ratingChart(points, { onSelect, label, sig = '' } = {}) {
     h('div', { class: 'chart-axis chart-axis-x' },
       h('span', null, points[0]?.date ? dateCompact(points[0].date) : ''),
       h('span', null, points.at(-1)?.date ? dateCompact(points.at(-1).date) : '')));
+}
+
+/** Damage lead over time: above the line you are ahead, below it the opponent. */
+export function momentumChart(points, { label, marker = null, sig = '' } = {}) {
+  const W = 1000, H = 220;
+  const end = points.at(-1)?.t || 1;
+  const peak = Math.max(1, ...points.map(p => Math.abs(p.diff)));
+  const x = t => (t / end) * W;
+  const y = v => H / 2 - (v / peak) * (H / 2 - 8);
+  const line = points.map((p, i) => (i ? 'L' : 'M') + x(p.t).toFixed(1) + ',' + y(p.diff).toFixed(1)).join(' ');
+  const area = line + ` L${x(points.at(-1).t).toFixed(1)},${H / 2} L${x(points[0].t).toFixed(1)},${H / 2} Z`;
+  const id = 'momentum-' + (++gradientSeq);
+  return h('figure', { class: 'momentum-chart', key: 'momentum:' + sig, 'data-sig': 'momentum:' + sig, role: 'img', 'aria-label': label },
+    s('svg', { class: 'chart-svg', viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', 'aria-hidden': 'true' },
+      s('defs', null,
+        s('clipPath', { id: id + '-up' }, s('rect', { x: 0, y: 0, width: W, height: H / 2 })),
+        s('clipPath', { id: id + '-down' }, s('rect', { x: 0, y: H / 2, width: W, height: H / 2 }))),
+      s('path', { class: 'momentum-area is-ahead', d: area, 'clip-path': `url(#${id}-up)` }),
+      s('path', { class: 'momentum-area is-behind', d: area, 'clip-path': `url(#${id}-down)` }),
+      s('line', { class: 'momentum-zero', x1: 0, x2: W, y1: H / 2, y2: H / 2 }),
+      s('path', { class: 'momentum-line', d: line }),
+      marker !== null ? s('line', { class: 'momentum-marker', x1: x(marker), x2: x(marker), y1: 0, y2: H }) : null));
 }
 
 /** Tiny occupancy line for lobby rows. */
@@ -132,7 +168,8 @@ export function occupancyChart(samples, { max, label, format }) {
     s('path', { class: 'chart-line chart-line-step', d })),
   marker);
   show(selected);
-  return h('div', { class: 'occupancy' }, plot, readout);
+  const sig = 'occupancy:' + top + ':' + samples.map(p => p.at.getTime() + '=' + p.players).join(',');
+  return h('div', { class: 'occupancy', key: sig, 'data-sig': sig }, plot, readout);
 }
 
 /**

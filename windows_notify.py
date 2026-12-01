@@ -24,8 +24,8 @@ APP_NAME = 'Matchroom Next'
 HELPER = Path(__file__).with_name('lobby_native') / 'NextLobbyBridge.exe'
 ICON = Path(__file__).with_name('forts_icon.png')
 ROUTES = ('radar', 'lobbies', 'live')
-COOLDOWN_SECONDS = {'radar': 120, 'lobbies': 180, 'live': 20}
-LIFETIME_MINUTES = {'radar': 10, 'lobbies': 5, 'test': 2, 'live': 5}
+COOLDOWN_SECONDS = {'radar': 120, 'lobbies': 180, 'live': 20, 'favorites': 60}
+LIFETIME_MINUTES = {'radar': 10, 'lobbies': 5, 'test': 2, 'live': 5, 'favorites': 10}
 # A focused client polls every 1.5 s; silence means the window is gone.
 FOCUS_STALE_SECONDS = 10
 BLOCKED = ('DisabledForApplication', 'DisabledForUser', 'DisabledByGroupPolicy', 'DisabledByManifest')
@@ -38,6 +38,7 @@ TEXTS = {
         'rooms': 'Новые комнаты',
         'more': '{names} и ещё {count}',
         'opponent': ('Соперник найден', '{name} · {map}'),
+        'favorite': ('{host} открыл комнату', '«{room}»', '«{room}» и ещё {count}'),
         'test': ('Уведомления включены', 'Так Next подскажет про сильных игроков и новые комнаты.'),
         'tiers': {'fpl': 'FPL', 'top20': 'Топ-20', 'top80': 'Места 21–80', 'current': 'Текущий топ'},
     },
@@ -48,6 +49,7 @@ TEXTS = {
         'rooms': 'New rooms',
         'more': '{names} and {count} more',
         'opponent': ('Opponent found', '{name} · {map}'),
+        'favorite': ('{host} opened a room', '"{room}"', '"{room}" and {count} more'),
         'test': ('Notifications are on', 'This is how Next flags strong players and new rooms.'),
         'tiers': {'fpl': 'FPL', 'top20': 'Top 20', 'top80': 'Places 21–80', 'current': 'Current top'},
     },
@@ -131,6 +133,15 @@ class WindowsNotifier:
         text = self._texts()
         body = text['more'].format(names=shown, count=count - 3) if count > 3 else shown
         self._background('lobbies', text['room' if count == 1 else 'rooms'], body, 'lobbies')
+        return True
+
+    def favorite_room(self, host, room, more=0):
+        """A host the player starred opened a room."""
+        if not host or not self._allow('favorites'):
+            return False
+        title, one, many = self._texts()['favorite']
+        body = (many if more else one).format(room=room or '—', count=more)
+        self._background('favorites', title.format(host=host), body, 'lobbies')
         return True
 
     def live_opponent(self, name, map_name=None):

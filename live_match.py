@@ -87,7 +87,7 @@ def fresh_match(ranked=False, now=0.0):
             'lobby_id': None, 'map': None, 'phase_at': now, 'joined_at': None,
             'started_at': None, 'my_side': None, 'winner_side': None, 'commanders': {},
             'replay': None, 'peers': [], 'roster': [], 'loading_ping_ms': {},
-            'matched_at': None, 'opponent_score': None}
+            'matched_at': None, 'opponent_score': None, 'attempt': 0, 'attempt_at': now}
 
 
 class LogParser:
@@ -102,6 +102,16 @@ class LogParser:
         self.uploads = []
         # Set by LogFollower while it reads lines written before Next caught up with the log.
         self.backlog = False
+
+    def _new_attempt(self, m, now):
+        """Forts keeps searching after a rejected match and hosts or joins again.
+        Nothing seen during the previous attempt (its lobby, peers, map, the time
+        we were matched) belongs to the next opponent."""
+        m.update(lobby_id=None, map=None, peers=[], roster=[], loading_ping_ms={},
+                 matched_at=None, opponent_score=None, joined_at=None, attempt_at=now)
+        m['attempt'] = m.get('attempt', 0) + 1
+        if m['phase'] == 'select':
+            self._phase('queue', now)
 
     def _phase(self, phase, now):
         if self.match['phase'] != phase:
@@ -131,11 +141,16 @@ class LogParser:
             if m['phase'] in ('idle', 'finished'):
                 self.match = m = fresh_match(False, now)
                 self._phase('lobby', now)
+            elif m['ranked'] and m['phase'] in ('queue', 'select') and found[0].startswith('Creating Host'):
+                # Only our own new room starts a new attempt ("X is hosting a game" may name someone else).
+                self._new_attempt(m, now)
             m['hosting'] = True
         elif kind == 'joining':
             if m['phase'] in ('idle', 'finished'):
                 self.match = m = fresh_match(False, now)
                 self._phase('lobby', now)
+            elif m['ranked'] and m['phase'] in ('queue', 'select'):
+                self._new_attempt(m, now)
             m['hosting'] = False
             m['joined_at'] = now
             m['lobby_id'] = None
@@ -206,7 +221,7 @@ class LogParser:
                 self.last_finished = m
         elif kind == 'rejected':
             if m['phase'] in ('queue', 'select'):
-                m['map'] = None
+                self._new_attempt(m, now)
                 self._phase('queue', now)
         elif kind == 'leave':
             if m['phase'] in ('queue', 'lobby', 'select'):
@@ -329,19 +344,26 @@ class TokenBook:
             logging.exception('Could not save player tokens')
 
 
-def resolve(match, self_id, rows, book, full_since=None):
+def resolve(match, self_id, rows, book, full_since=None, exclude=()):
     """Find the opponent of our ranked match in a lobby-list snapshot.
 
     Returns None while nobody has joined, else a dict with steam_id (None when
     only an unknown token is visible), token, source and confidence.
+    `exclude` holds rooms of earlier, rejected attempts of this search.
     """
     full_since = full_since or {}
     ranked = [r for r in rows or [] if r.get('ranked') and isinstance(r.get('tokens'), list)]
     own_token = book.own(self_id) if self_id else None
     row, via = None, None
     if match.get('lobby_id'):
+        # Forts named the room of this attempt: that is certain.
         row = next((r for r in ranked if r.get('id') == match['lobby_id']), None)
         via = 'lobby_id' if row else None
+    # Without the room's id, ignore rooms of earlier attempts that are still listed
+    # and rooms that were already full before this attempt began.
+    attempt_at = match.get('attempt_at') or 0
+    ranked = [r for r in ranked if r is row or (
+        r.get('id') not in exclude and not (r.get('id') in full_since and full_since[r.get('id')] < attempt_at - 5))]
     if row is None and own_token:
         row = next((r for r in ranked if own_token in r['tokens']), None)
         via = 'token' if row else None
@@ -415,6 +437,8 @@ class LiveMatchService:
         except (OSError, ValueError, AttributeError):
             pass
         self.match_ref = None
+        self.attempt_ref = None
+        self.stale_rooms = []
         self.opponent = None
         self.full_since = {}
         self.intel, self.intel_key = None, None
@@ -424,6 +448,8 @@ class LiveMatchService:
         self.last_refresh = 0.0
         self.announced = None
         self.learned_replay = None
+        self.learn_revision = None
+        self._users_cache = None
         self.game_running = False
         self.players = None
         self.last_match_path = self.directory / 'last-match.json'
@@ -458,11 +484,17 @@ class LiveMatchService:
     def _users(self):
         if self.users_dir:
             return Path(self.users_dir)
+        # Finding Forts reads the registry and Steam's library list: once a minute is plenty.
+        now = time.monotonic()
+        if self._users_cache and now - self._users_cache[0] < 60:
+            return self._users_cache[1]
         try:
             from steam_native import locate_dll
-            return locate_dll().parent / 'users'
+            users = locate_dll().parent / 'users'
         except (OSError, RuntimeError):
-            return None
+            users = None
+        self._users_cache = (now, users)
+        return users
 
     def _log_path(self):
         users = self._users()
@@ -516,31 +548,52 @@ class LiveMatchService:
         self._observe(rows, now)
         with self.lock:
             self.game_running = running
-            if match is not self.match_ref:
-                self.match_ref, self.opponent, self.announced = match, None, None
+            attempt = match.get('attempt')
+            if match is not self.match_ref or attempt != self.attempt_ref:
+                if match is self.match_ref:
+                    # Same search, new attempt: the previous room must not be matched again.
+                    for room in ((self.opponent or {}).get('lobby_id'),):
+                        if room:
+                            self.stale_rooms = (self.stale_rooms + [room])[-20:]
+                else:
+                    self.stale_rooms = []
+                self.match_ref, self.attempt_ref = match, attempt
+                self.opponent, self.announced = None, None
                 self.intel, self.intel_key, self.live_probe_at = None, None, 0.0
             if running and match['ranked'] and match['phase'] in ACTIVE:
-                found = resolve(match, self_id, rows, self.book, self.full_since)
-                if found and (not self.opponent or not self.opponent.get('steam_id') or
-                              (found.get('steam_id') and found['confidence'] == 'confirmed')):
+                found = resolve(match, self_id, rows, self.book, self.full_since, self.stale_rooms)
+                old = self.opponent or {}
+                # A different player token in our room means a different player, whatever we guessed before.
+                contradicted = (found and found.get('token') and old.get('token')
+                                and found['token'] != old['token'] and old.get('source') != 'replay')
+                if found and old.get('source') != 'replay' and (
+                        not old or not old.get('steam_id') or contradicted or
+                        (found.get('steam_id') and found['confidence'] == 'confirmed')):
                     old = self.opponent or {}
                     if found.get('steam_id') == old.get('steam_id') and not found.get('name') and old.get('name'):
                         found['name'] = old['name']
                     self.opponent = dict(found, found_at=old.get('found_at') or now)
-                if (not self.opponent or not self.opponent.get('steam_id')) and match['phase'] in ('loading', 'playing'):
+                # The replay Forts writes from launch names both players: it settles who the
+                # opponent is, also when commander select showed a guess from the lobby list.
+                if match['phase'] in ('loading', 'playing') and (self.opponent or {}).get('source') != 'replay':
                     other = self._opponent_from_live_replay(match, self_id)
                     if other:
                         old = self.opponent or {}
+                        same = old.get('steam_id') == other['steam_id']
                         if old.get('token'):
                             self.book.learn(old['token'], other['steam_id'])
-                        self.opponent = dict(old, steam_id=other['steam_id'],
-                                             name=known_name(other.get('name')) or old.get('name'),
+                        if not same and old.get('steam_id'):
+                            logging.info('Opponent corrected by the replay header (%s, was %s).',
+                                         old.get('source'), 'lobby guess' if old.get('confidence') != 'confirmed' else 'confirmed')
+                        self.opponent = dict(old if same else {k: v for k, v in old.items() if k in ('token', 'lobby_id', 'found_at')},
+                                             steam_id=other['steam_id'],
+                                             name=known_name(other.get('name')) or (old.get('name') if same else None),
                                              source='replay', confidence='confirmed',
                                              found_at=old.get('found_at') or now)
                 if ((not self.opponent or not self.opponent.get('steam_id')) and match['phase'] != 'queue'
                         and self._tools() and self_id and self.live_probe is None and now >= self.live_probe_at):
                     self.live_probe, self.live_probe_at = match, now + 5
-                    threading.Thread(target=self._ask_forts_tools, args=(self_id, now, match),
+                    threading.Thread(target=self._ask_forts_tools, args=(self_id, now, match, attempt),
                                      daemon=True, name='live-opponent').start()
                 if (not self.opponent or not self.opponent.get('steam_id')) and now - self.last_refresh >= 5 and self.lobbies:
                     self.last_refresh = now
@@ -565,7 +618,14 @@ class LiveMatchService:
                     self.announced = opponent_id
                     self._notify()
         if match['phase'] == 'finished' and match.get('replay') and self.learned_replay != match['replay']:
-            self._learn_from_replay(match, self_id)
+            # Only ranked replays reach the archive; look again only when the archive changed.
+            from match_history import is_ranked_replay
+            revision = getattr(self.history, 'revision', None)
+            if not is_ranked_replay(match['replay']):
+                self.learned_replay = match['replay']
+            elif revision is None or revision != self.learn_revision:
+                self.learn_revision = revision
+                self._learn_from_replay(match, self_id)
         self.book.save()
 
     def _capture_finished(self, parser, log_path, self_id):
@@ -663,7 +723,7 @@ class LiveMatchService:
             except Exception:
                 logging.exception('Could not store a score upload from the Forts log')
 
-    def _ask_forts_tools(self, self_id, now, match):
+    def _ask_forts_tools(self, self_id, now, match, attempt=None):
         try:
             tools = self._tools()
             if not tools:
@@ -677,6 +737,7 @@ class LiveMatchService:
             with self.lock:
                 previous = self.opponent or {}
                 if (self.match_ref is not match or self.follower.parser.match is not match or self._tools() is not tools
+                        or (attempt is not None and self.attempt_ref != attempt)
                         or match['phase'] not in ('select', 'loading', 'playing') or not self.game_running
                         or previous.get('steam_id') or other['steam_id'] == self_id
                         # Compare with the moment we were matched: phase_at moves on at loading
@@ -871,11 +932,15 @@ class LiveMatchService:
 
     def start(self):
         def run():
+            last_error, logged_at = None, 0.0
             while not self.stop.is_set():
                 try:
                     self.tick()
-                except Exception:
-                    logging.exception('Live match tracking failed')
+                except Exception as exc:
+                    # A repeating failure would otherwise write a traceback every second.
+                    if repr(exc) != last_error or time.monotonic() - logged_at > 300:
+                        logging.exception('Live match tracking failed')
+                        last_error, logged_at = repr(exc), time.monotonic()
                 self.stop.wait(1)
         self.thread = threading.Thread(target=run, daemon=True, name='live-match')
         self.thread.start()

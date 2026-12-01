@@ -1,6 +1,7 @@
 """Read-only Steamworks helper, isolated from the local web server process."""
 import ctypes as C
 import json
+import logging
 import os
 from pathlib import Path
 import sys
@@ -20,6 +21,26 @@ class Downloaded(C.Structure):
 class Entry(C.Structure):
     _fields_ = [('steam_id', C.c_uint64), ('rank', C.c_int), ('score', C.c_int),
                 ('details_count', C.c_int), ('ugc', C.c_uint64)]
+
+
+MILESTONE_RANKS = (1, 10, 20, 50, 100)
+
+
+def milestone_scores(entries, own_rank):
+    """Score held at each milestone place above `own_rank` ({rank: score}).
+
+    `entries` are (rank, score) pairs of the board's top. With tied scores a
+    place may be missing; the nearest place above it stands in.
+    """
+    rows = sorted((rank, score) for rank, score in entries if rank > 0)
+    found = {}
+    for target in MILESTONE_RANKS:
+        if target >= own_rank:
+            continue
+        candidates = [score for rank, score in rows if rank <= target]
+        if candidates:
+            found[target] = min(candidates)
+    return found
 
 
 def points_to_overtake(player_score, above_score):
@@ -330,8 +351,10 @@ def radar(season, ids):
         players, top = {}, []
         leaderboard_status = top_status = 'unavailable'
         try:
-            found = wait(fn('ISteamUserStats_FindLeaderboard', C.c_uint64,
-                            C.c_void_p, C.c_char_p)(stats, f's{season:02d}_Multiplayer1'.encode()), Found, 1104)
+            from ranking_seasons import leaderboard_name
+            name = leaderboard_name(season)
+            found = name and wait(fn('ISteamUserStats_FindLeaderboard', C.c_uint64,
+                                     C.c_void_p, C.c_char_p)(stats, name.encode()), Found, 1104)
         except RuntimeError:
             found = None
         if found and found.found:
@@ -494,7 +517,7 @@ def lookup(season, ids, leader_id=None, *, season_probe=False):
         f.restype, f.argtypes = result, list(args)
         return f
     if not _init(fn):
-        raise RuntimeError('Steam недоступен. Запустите Steam под аккаунтом с Forts и перезапустите START.cmd.')
+        raise RuntimeError('Steam недоступен. Запусти Steam под аккаунтом с Forts и перезапусти Next.')
     try:
         stats = fn('SteamUserStats_v012', C.c_void_p)()
         utils = fn('SteamUtils_v010', C.c_void_p)()
@@ -517,11 +540,17 @@ def lookup(season, ids, leader_id=None, *, season_probe=False):
                         raise RuntimeError('Ошибка чтения рейтинга Steam.')
                     return out
                 time.sleep(.05)
-            raise RuntimeError('Steam не ответил вовремя. Попробуйте обновить данные.')
+            raise RuntimeError('Steam не ответил вовремя. Попробуй обновить данные.')
         find = fn('ISteamUserStats_FindLeaderboard', C.c_uint64, C.c_void_p, C.c_char_p)
 
+        from ranking_seasons import leaderboard_name
+
         def find_board(number):
-            found = wait(find(stats, f's{number:02d}_Multiplayer1'.encode()), Found, 1104)
+            name = leaderboard_name(number)
+            if not name:
+                logging.warning('The Steam board name of ranked season %s is not known yet.', number)
+                return 0
+            found = wait(find(stats, name.encode()), Found, 1104)
             return found.board if found.found else 0
 
         if season_probe:
@@ -608,6 +637,21 @@ def lookup(season, ids, leader_id=None, *, season_probe=False):
                         own['leader_above_status'] = 'unavailable'
                 except Exception:
                     own['leader_above_status'] = 'unavailable'
+                # The season's milestones (1, 10, 20, 50, 100): one read of the top of the board.
+                try:
+                    top = min(max(MILESTONE_RANKS), own['rank'] - 1)
+                    handle = fn('ISteamUserStats_DownloadLeaderboardEntries', C.c_uint64,
+                                C.c_void_p, C.c_uint64, C.c_int, C.c_int, C.c_int)(stats, board, 0, 1, top)
+                    page = wait(handle, Downloaded, 1105)
+                    if page.board == board:
+                        entries = []
+                        for i in range(page.count):
+                            entry = Entry()
+                            if get_entry(stats, page.entries, i, C.byref(entry), None, 0):
+                                entries.append((entry.rank, entry.score))
+                        own['milestones'] = milestone_scores(entries, own['rank'])
+                except Exception:
+                    pass
         for sid, name in names.items():
             if sid in players:
                 players[sid]['name'] = name

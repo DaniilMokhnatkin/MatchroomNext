@@ -5,10 +5,10 @@ import { setLanguage, t } from './lib/i18n.js';
 import { createRouter, VIEWS } from './lib/router.js';
 import {
   store, startPolling, addFiles, openSettings, openDialog, closeDialog, toggleMenu, loadMatchSteam, loadOwner,
-  refreshRadar, refreshLobbies, trackWindow, loadCasual, loadDossier, loadReplay, startUpdateChecks,
+  refreshRadar, refreshLobbies, trackWindow, loadCasual, loadDossier, loadReplay, startUpdateChecks, noteUserInput,
 } from './app/controller.js';
 import { appView } from './views/shell.js';
-import { stepMatch } from './views/matches.js';
+import { stepMatch, matchAction } from './views/matches.js';
 
 const boot = JSON.parse(document.getElementById('boot').textContent || '{}');
 setToken(boot.token);
@@ -80,6 +80,11 @@ store.subscribe(state => {
 
 const typing = target => target instanceof HTMLElement && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
 
+// The app only opens the match screen by itself while nobody is using it.
+for (const type of ['pointerdown', 'keydown', 'wheel']) {
+  window.addEventListener(type, noteUserInput, { capture: true, passive: true });
+}
+
 document.addEventListener('keydown', event => {
   const state = store.get();
   if ((event.ctrlKey || event.metaKey) && (event.key === 'k' || event.key === 'K' || event.code === 'KeyK')) {
@@ -106,6 +111,9 @@ document.addEventListener('keydown', event => {
   if (/^[1-6]$/.test(event.key)) {
     router.go(VIEWS[Number(event.key) - 1]);
     event.preventDefault();
+  } else if (event.key === '7' && state.app.owner_steam_id) {
+    router.go('player', state.app.owner_steam_id);
+    event.preventDefault();
   } else if (event.key === '/') {
     const input = document.querySelector('#view .search-field input');
     if (input) { event.preventDefault(); input.focus(); input.select(); }
@@ -117,6 +125,10 @@ document.addEventListener('keydown', event => {
   } else if (view === 'matches' && (event.key === 'k' || event.key === 'K' || event.key === 'л' || event.key === 'ArrowUp')) {
     event.preventDefault();
     stepMatch(state, ctx, -1);
+  } else if (view === 'matches' && event.key === 'Enter' && !event.target.closest?.('a, button, select, summary, [role="tab"]')) {
+    if (matchAction(state, ctx, 'analysis')) event.preventDefault();
+  } else if (view === 'matches' && (event.key === 'w' || event.key === 'W' || event.key === 'ц' || event.key === 'Ц')) {
+    if (matchAction(state, ctx, 'watch')) event.preventDefault();
   } else if (event.key === 'r' || event.key === 'R' || event.key === 'к') {
     if (view === 'overview') loadOwner(true);
     else if (view === 'matches') loadMatchSteam(true);

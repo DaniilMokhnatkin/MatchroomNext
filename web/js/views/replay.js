@@ -5,9 +5,11 @@ import { icon } from '../lib/icons.js';
 import { t, number, dateLong, time, duration, getLanguage } from '../lib/i18n.js';
 import { routeHash } from '../lib/router.js';
 import { METRICS, formatMetric, deviationTone, deviationText, stampDate, replaySides, replaySeries } from '../domain/analysis.js';
-import { nameOf, ownerId, store, loadReplay, loadReplayPlayerCurves } from '../app/controller.js';
+import { nameOf, ownerId, store, loadReplay, loadReplayPlayerCurves, watchReplay } from '../app/controller.js';
 import { panel, avatar, chip, emptyState, skeleton, button, hint, select, segmented } from '../ui/components.js';
-import { seriesChart } from '../ui/charts.js';
+import { seriesChart, momentumChart } from '../ui/charts.js';
+import { matchInsights } from '../domain/insights.js';
+import { dossierLink } from './common.js';
 
 function commanderName(state, slug) {
   const names = state.boot.commanderNames || {};
@@ -52,7 +54,7 @@ function playersTable(state, data, groups) {
           data.commanders?.[side] ? h('span', { class: 'muted' }, commanderName(state, data.commanders[side])) : null)),
         players.map(player => h('tr', { key: player.steam_id || player.name },
           h('td', null, h('span', { class: 'cell-player' },
-            avatar({ name: displayName(state, player), src: state.profiles[player.steam_id]?.avatar, size: 'sm' }),
+            dossierLink(player.steam_id, avatar({ name: displayName(state, player), src: state.profiles[player.steam_id]?.avatar, size: 'sm' }), { nested: true }),
             player.steam_id
               ? h('a', { class: 'cell-link ellipsis', href: routeHash('player', player.steam_id) }, displayName(state, player))
               : h('span', { class: 'ellipsis' }, displayName(state, player)))),
@@ -134,6 +136,73 @@ function charts(state, entry, groups) {
   });
 }
 
+const clock = seconds => formatMetric('time', Math.max(0, seconds));
+
+function factorValue(id, value) {
+  const metric = METRICS.find(row => row.id === id);
+  return formatMetric(metric?.kind === 'ratio' ? 'ratio' : metric?.kind || 'int', value);
+}
+
+/** One reason: you vs them, a split bar, and who it favoured. */
+function factorRow(row, labels) {
+  const share = row.mine + row.theirs > 0 ? row.mine / (row.mine + row.theirs) : 0.5;
+  const favoursYou = row.gap > 0;
+  const how = row.ratio && row.ratio >= 1.15 ? '×' + number(row.ratio, { maximumFractionDigits: 1 }) : t('factorNoticeably');
+  return h('li', { class: 'factor', 'data-tone': favoursYou ? 'win' : 'loss' },
+    h('div', { class: 'factor-head' },
+      h('span', { class: 'factor-name' }, t('metric_' + row.id)),
+      h('span', { class: 'factor-verdict' }, t(favoursYou ? 'factorForYou' : 'factorForThem', { how, them: labels.themShort }))),
+    h('div', { class: 'factor-values' },
+      h('span', { class: 'num' }, factorValue(row.id, row.mine)),
+      h('span', { class: 'factor-bar', style: { '--share': String(share) }, 'aria-hidden': 'true' }),
+      h('span', { class: 'num' }, factorValue(row.id, row.theirs))));
+}
+
+function eventText(event, labels) {
+  if (event.kind === 'end') return t(event.result === 'win' ? 'eventEndWin' : event.result === 'loss' ? 'eventEndLoss' : 'eventEnd', labels);
+  return t('event_' + event.kind + '_' + event.who, { count: event.count, ...labels });
+}
+
+/** "The main thing": why the game went the way it did, in four quick reads. */
+export function insightsPanel(state, data) {
+  const found = matchInsights(data, ownerId(state));
+  if (!found) return null;
+  const mine = found.perspective === 'you';
+  const labels = { themShort: t(found.opponents > 1 ? 'themMany' : 'themOne'), them: t(found.opponents > 1 ? 'themManyWho' : 'themOneWho') };
+  const caption = !mine ? t('insightsSides') : found.result === 'win' ? t('insightsWhyWin') : found.result === 'loss' ? t('insightsWhyLoss') : t('insightsNeutral');
+  const turn = found.turn;
+  const turnText = !turn ? null : turn.fromStart
+    ? t(turn.leader === 'you' ? 'turnFromStartYou' : 'turnFromStartThem', { time: clock(turn.t), ...labels })
+    : t(turn.leader === 'you' ? 'turnYou' : 'turnThem', { time: clock(turn.t), ...labels });
+  return panel({
+    title: t('insightsTitle'), caption, className: 'insights-panel',
+    children: h('div', { class: 'insights' },
+      h('div', { class: 'insights-why' },
+        found.decisive.length
+          ? h('ul', { class: 'factor-list' }, found.decisive.map(row => factorRow(row, labels)))
+          : h('p', { class: 'muted' }, t('insightsEven')),
+        found.despite.length ? h('p', { class: 'insights-despite' }, icon('info', 'icon-sm'),
+          t(found.result === 'loss' ? 'despiteLoss' : 'despiteWin', { metric: t('metric_' + found.despite[0].id) })) : null,
+        found.upset ? h('p', { class: 'insights-upset' }, icon('alert', 'icon-sm'), t(found.result === 'win' ? 'upsetWin' : 'upsetLoss', labels)) : null),
+      h('div', { class: 'insights-momentum' },
+        h('div', { class: 'insights-sub' }, h('strong', null, t('momentumTitle')), h('span', { class: 'muted' }, t('momentumCaption', labels))),
+        found.momentum.length > 2 ? momentumChart(found.momentum, { label: t('momentumTitle'), marker: turn && !turn.fromStart ? turn.t : null, sig: data.key + ':' + found.momentum.length }) : null,
+        turnText ? h('p', { class: 'insights-turn' }, h('span', { class: 'chip chip-accent' }, icon('flame', 'icon-sm'), clock(turn.t)), h('span', null, turnText)) : null),
+      found.events.length ? h('div', { class: 'insights-timeline' },
+        h('div', { class: 'insights-sub' }, h('strong', null, t('timelineTitle'))),
+        h('ol', { class: 'timeline' }, found.events.map(event => h('li', { class: 'timeline-row', 'data-who': event.who || 'none' },
+          h('time', { class: 'num' }, clock(event.t)),
+          h('span', { class: 'timeline-dot', 'aria-hidden': 'true' }),
+          h('span', null, eventText(event, labels)))))) : null,
+      found.norm.length ? h('div', { class: 'insights-norm' },
+        h('div', { class: 'insights-sub' }, h('strong', null, t('normTitle'))),
+        h('ul', { class: 'norm-list' }, found.norm.map(note => h('li', { class: 'norm-note', 'data-tone': note.improved ? 'win' : 'loss' },
+          h('span', null, t('metric_' + note.id)),
+          h('span', { class: 'num' }, (note.pct > 0 ? '+' : note.pct < 0 ? '−' : '') + Math.round(Math.abs(note.pct) * 100) + ' %'),
+          h('small', { class: 'muted' }, t(note.improved ? 'normBetter' : 'normWorse')))))) : null),
+  });
+}
+
 function teamFacts(state, groups) {
   const fact = (key, value, sub = '', title = '') => h('div', null,
     h('dt', { title }, t(key)), h('dd', { class: 'num' }, value, sub ? h('small', { class: 'muted' }, sub) : null));
@@ -198,9 +267,14 @@ export function replayView(state, ctx) {
         h('h2', null, data.map || 'Forts'),
         h('p', { class: 'muted' }, [date ? dateLong(date) + ' · ' + time(date) : null, t('lengthValue', { value: duration(Math.round(data.duration)) })].filter(Boolean).join(' · '))),
       h('div', { class: 'analysis-hero-side' },
-        data.winner_side ? chip(t('sideWon', { n: data.winner_side }), { tone: 'accent', icon: 'trophy' }) : chip(t('resultUnknown')),
+        // Your own result when you played; the side number only for other people's games.
+        groups[0].role === 'yourReplaySide' && data.winner_side
+          ? chip(t(data.winner_side === groups[0].side ? 'yourWin' : 'yourLoss'), { tone: data.winner_side === groups[0].side ? 'win' : 'loss', icon: 'trophy' })
+          : data.winner_side ? chip(t('sideWon', { n: data.winner_side }), { tone: 'accent', icon: 'trophy' }) : chip(t('resultUnknown')),
         data.truncated ? chip(t('truncated'), { tone: 'loss' }) : null,
+        button({ label: t('watchInForts'), icon: 'play', variant: 'secondary', size: 'sm', onClick: () => watchReplay({ key: data.key || state.route.id }) }),
         button({ label: t('back'), icon: 'arrowLeft', variant: 'ghost', size: 'sm', onClick: () => history.back() }))),
+    insightsPanel(state, data),
     playersTable(state, data, groups),
     charts(state, entry, groups),
     teamFacts(state, groups),

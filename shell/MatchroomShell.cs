@@ -14,6 +14,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
@@ -39,12 +40,25 @@ namespace MatchroomNext
         {
             string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
             DataDir = Path.Combine(exeDir, "MatchroomNextData");
-            Directory.CreateDirectory(DataDir);
+            try
+            {
+                Directory.CreateDirectory(DataDir);
+            }
+            catch (Exception ex)
+            {
+                // Program Files, a read-only share or a locked folder: explain instead of crashing.
+                MessageBox.Show("Matchroom Next хранит данные рядом с собой, но папка недоступна для записи:\n" + DataDir +
+                    "\n\n" + ex.Message + "\n\nПеренеси программу в обычную папку, например в Документы или на Рабочий стол.",
+                    Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 2;
+            }
             Demo = Array.IndexOf(args, "--demo") >= 0;
 
             string key = Hex(SHA256.Create().ComputeHash(Encoding.UTF8.GetBytes(DataDir.ToLowerInvariant()))).Substring(0, 24);
             bool first;
-            Mutex mutex = new Mutex(true, "Local\\MatchroomNextShell-" + key + (Demo ? "-demo" : ""), out first);
+            // A static field keeps the single-instance guard alive: a local could be collected
+            // by the optimised JIT minutes after start, and a second shell would start.
+            instance = new Mutex(true, "Local\\MatchroomNextShell-" + key + (Demo ? "-demo" : ""), out first);
             EventWaitHandle activate = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\MatchroomNextActivate-" + key + (Demo ? "-demo" : ""));
             if (!first)
             {
@@ -65,6 +79,17 @@ namespace MatchroomNext
             AppDomain.CurrentDomain.AssemblyResolve += Runtime.Resolve;
             Runtime.PrepareNativeSearchPath(RuntimeDir);
             return Run(args, activate);
+        }
+
+        static Mutex instance;
+
+        /// <summary>Let the next version of the shell start while this one is closing after an update.</summary>
+        public static void ReleaseInstance()
+        {
+            if (instance == null) return;
+            try { instance.ReleaseMutex(); } catch (Exception) { }
+            instance.Dispose();
+            instance = null;
         }
 
         // Kept out of Main so the WebView2 assemblies are only needed after the resolver is set.
@@ -88,12 +113,64 @@ namespace MatchroomNext
         }
     }
 
-    // Embedded files: the Python service and the WebView2 libraries.
+    // Self-update: the service downloads and verifies the release; the shell swaps its own EXE.
+    // Windows allows renaming a running EXE, so no helper script is needed: this EXE becomes
+    // "*.previous", the download takes its name, the new version starts, and it removes the
+    // old copy once its service is up (so a version that cannot start leaves the old EXE in place).
+    static class Updater
+    {
+        public static string Swap(string staged, string digest)
+        {
+            string target = Application.ExecutablePath;
+            string backup = target + ".previous";
+            try
+            {
+                string full = Path.GetFullPath(staged);
+                if (!string.Equals(Path.GetDirectoryName(full), Path.GetDirectoryName(target), StringComparison.OrdinalIgnoreCase)
+                    || !Path.GetFileName(full).StartsWith(Path.GetFileName(target) + ".", StringComparison.OrdinalIgnoreCase)
+                    || !full.EndsWith(".update", StringComparison.OrdinalIgnoreCase) || !File.Exists(full))
+                    return "скачанный файл не найден.";
+                string actual;
+                using (FileStream stream = File.OpenRead(full)) actual = Program.Hex(SHA256.Create().ComputeHash(stream));
+                if (!string.Equals(actual, digest, StringComparison.OrdinalIgnoreCase))
+                    return "контрольная сумма скачанного файла не совпала.";
+                if (File.Exists(backup)) File.Delete(backup);
+                File.Move(target, backup);
+                try { File.Move(full, target); }
+                catch (Exception) { File.Move(backup, target); throw; }
+                Program.ReleaseInstance();
+                ProcessStartInfo info = new ProcessStartInfo(target);
+                info.UseShellExecute = false;
+                info.WorkingDirectory = Path.GetDirectoryName(target);
+                Process.Start(info);
+                return null;
+            }
+            catch (Exception ex)
+            {
+                return ex.Message;
+            }
+        }
+
+        public static void CleanUp()
+        {
+            try
+            {
+                string target = Application.ExecutablePath;
+                foreach (string path in Directory.GetFiles(Path.GetDirectoryName(target), Path.GetFileName(target) + ".*"))
+                    if (path.EndsWith(".previous", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".update", StringComparison.OrdinalIgnoreCase))
+                        try { File.Delete(path); } catch (Exception) { }
+            }
+            catch (Exception) { }
+        }
+    }
+
+    // Embedded files: the Python service (a PyInstaller folder, zipped) and the WebView2 libraries.
+    // They are unpacked once per build into MatchroomNextData\runtime\<build>; later starts reuse
+    // that folder, so Python is no longer unpacked into %TEMP% on every launch.
     static class Runtime
     {
         static readonly string[][] Files = new string[][]
         {
-            new string[] { "service.exe", "MatchroomService.exe" },
             new string[] { "core.dll", "Microsoft.Web.WebView2.Core.dll" },
             new string[] { "winforms.dll", "Microsoft.Web.WebView2.WinForms.dll" },
             new string[] { "loader.dll", "WebView2Loader.dll" },
@@ -104,27 +181,46 @@ namespace MatchroomNext
         public static string Unpack(string dataDir)
         {
             Assembly self = Assembly.GetExecutingAssembly();
-            string build;
-            using (Stream service = self.GetManifestResourceStream("service.exe"))
+            string digest;
+            using (Stream service = self.GetManifestResourceStream("service.zip"))
             {
-                // The folder name follows the service build, so a new build unpacks fresh files.
-                byte[] hash = SHA256.Create().ComputeHash(service);
-                build = Program.Hex(hash).Substring(0, 12);
+                digest = Program.Hex(SHA256.Create().ComputeHash(service));
             }
+            // The folder name follows the service build, so a new build unpacks fresh files.
+            string build = digest.Substring(0, 12);
             string root = Path.Combine(dataDir, "runtime");
             string dir = Path.Combine(root, build);
-            Directory.CreateDirectory(dir);
-            foreach (string[] file in Files)
+            string marker = Path.Combine(dir, ".complete");
+            // The marker holds the full digest: a partly written or altered folder is unpacked again.
+            if (!File.Exists(Path.Combine(dir, "MatchroomService.exe")) || !File.Exists(marker)
+                || File.ReadAllText(marker).Trim() != digest)
             {
-                string target = Path.Combine(dir, file[1]);
-                using (Stream source = self.GetManifestResourceStream(file[0]))
+                string temporary = dir + ".tmp";
+                if (Directory.Exists(temporary)) Directory.Delete(temporary, true);
+                Directory.CreateDirectory(temporary);
+                string limit = Path.GetFullPath(temporary) + Path.DirectorySeparatorChar;
+                using (Stream service = self.GetManifestResourceStream("service.zip"))
+                using (ZipArchive zip = new ZipArchive(service, ZipArchiveMode.Read))
                 {
-                    if (File.Exists(target) && new FileInfo(target).Length == source.Length) continue;
-                    string temporary = target + ".tmp";
-                    using (FileStream output = File.Create(temporary)) source.CopyTo(output);
-                    if (File.Exists(target)) File.Delete(target);
-                    File.Move(temporary, target);
+                    foreach (ZipArchiveEntry entry in zip.Entries)
+                    {
+                        string path = Path.GetFullPath(Path.Combine(temporary, entry.FullName));
+                        if (!path.StartsWith(limit, StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidDataException("Повреждённый архив службы.");
+                        if (entry.FullName.EndsWith("/")) { Directory.CreateDirectory(path); continue; }
+                        Directory.CreateDirectory(Path.GetDirectoryName(path));
+                        using (Stream input = entry.Open())
+                        using (FileStream output = File.Create(path)) input.CopyTo(output);
+                    }
                 }
+                foreach (string[] file in Files)
+                {
+                    using (Stream source = self.GetManifestResourceStream(file[0]))
+                    using (FileStream output = File.Create(Path.Combine(temporary, file[1]))) source.CopyTo(output);
+                }
+                File.WriteAllText(Path.Combine(temporary, ".complete"), digest);
+                if (Directory.Exists(dir)) Directory.Delete(dir, true);
+                Directory.Move(temporary, dir);
             }
             ServiceExe = Path.Combine(dir, "MatchroomService.exe");
             CleanOldBuilds(root, build);
@@ -166,6 +262,8 @@ namespace MatchroomNext
         readonly Label splash = new Label();
         Process service;
         string url;
+        // A verified update the service handed over; applied when the service has stopped.
+        string pendingUpdate, pendingDigest;
         bool coreReady, navigated, closing, serviceFailed;
         public int ExitCode;
 
@@ -337,14 +435,24 @@ namespace MatchroomNext
                 while ((line = service.StandardOutput.ReadLine()) != null)
                 {
                     string text = line;
-                    if (text.StartsWith("READY ")) Post(delegate { url = text.Substring(6).Trim(); TryNavigate(); });
+                    if (text.StartsWith("READY "))
+                    {
+                        Post(delegate { url = text.Substring(6).Trim(); TryNavigate(); });
+                        // This version runs: the EXE kept for a failed update and stray downloads can go.
+                        Updater.CleanUp();
+                    }
+                    else if (text.StartsWith("UPDATE "))
+                    {
+                        string[] parts = text.Substring(7).Split('\t');
+                        if (parts.Length == 2) Post(delegate { pendingUpdate = parts[0]; pendingDigest = parts[1].Trim(); });
+                    }
                     else if (text.StartsWith("OPEN ")) Post(delegate { OpenRoute(text.Substring(5).Trim()); });
                     else if (text.StartsWith("ERROR already-running"))
                     {
                         serviceFailed = true;
                         Post(delegate
                         {
-                            Fail("Matchroom Next уже запущен: возможно, другая версия или окно в браузере.\n\nЗавершите её (Настройки → Завершить Next или Диспетчер задач) и откройте программу снова.");
+                            Fail("Matchroom Next уже запущен: возможно, другая версия или окно в браузере.\n\nЗаверши её (Настройки → Завершить Next или Диспетчер задач) и открой программу снова.");
                         });
                     }
                 }
@@ -355,10 +463,24 @@ namespace MatchroomNext
             {
                 Post(delegate
                 {
-                    if (service.ExitCode == 0) Close();
+                    if (service.ExitCode == 0 && pendingUpdate != null) ApplyUpdate();
+                    else if (service.ExitCode == 0) Close();
                     else Fail("Служба Matchroom остановилась (код " + service.ExitCode + ").\nПодробности: MatchroomNextData\\matchroom.log");
                 });
             }
+        }
+
+        void ApplyUpdate()
+        {
+            string error = Updater.Swap(pendingUpdate, pendingDigest);
+            pendingUpdate = null;
+            if (error != null)
+            {
+                Fail("Обновление не установлено: " + error + "\nMatchroom Next остаётся на текущей версии. Открой программу снова.");
+                return;
+            }
+            closing = true;
+            Close();
         }
 
         void Post(MethodInvoker action)

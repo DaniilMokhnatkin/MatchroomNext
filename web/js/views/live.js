@@ -1,14 +1,19 @@
 // Live match: who you face from commander select on, and how both of you play.
 import { h } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
-import { t, number, signed, percent, duration, dateCompact, time } from '../lib/i18n.js';
+import { t, number, signed, percent, duration, dateCompact, time, getLanguage } from '../lib/i18n.js';
 import { routeHash } from '../lib/router.js';
 import { PHASES, phaseIndex, stakes, compareRows, edge, mapRecord, seasonRecord } from '../domain/live.js';
-import { validSteamId } from '../domain/matches.js';
-import { liveNameOf, ownerId, openSettings, isDemo, store, loadReplay } from '../app/controller.js';
+import { validSteamId, outcome } from '../domain/matches.js';
+import { liveNameOf, ownerId, ownerRating, openSettings, isDemo, loadReplay, watchReplay, loadDossier, loadMapMeta, store, nameOf, loadProfiles } from '../app/controller.js';
+import { deviceName } from '../domain/devices.js';
+import { currentSession } from '../domain/overview.js';
+import { insightsPanel } from './replay.js';
+import { sessionPanel } from './overview.js';
 import { formatMetric } from '../domain/analysis.js';
 import { panel, avatar, chip, meter, emptyState, hint, button, externalLink } from '../ui/components.js';
-import { rankText } from './common.js';
+import { rankText, devBadge, commanderLabel, dossierLink } from './common.js';
+import { isDeveloper } from '../domain/matches.js';
 
 const ACTIVE = ['queue', 'select', 'loading', 'playing'];
 
@@ -28,27 +33,16 @@ function since(live) {
   return duration(Math.max(0, Math.round(Date.now() / 1000 - live.since)));
 }
 
-function stepper(live, currentLive, showingResult) {
+function stepper(live) {
   const current = phaseIndex(live.phase);
   return h('ol', { class: 'live-steps', 'aria-label': t('livePhases') },
-    PHASES.map((phase, index) => {
-      const result = phase === 'finished' && currentLive.last_match;
-      const active = showingResult && phase === currentLive.phase && phase !== 'finished';
-      const content = [
-        h('span', { class: 'live-step-mark', 'aria-hidden': 'true' }, index < current ? icon('check', 'icon-sm') : String(index + 1)),
-        h('span', { class: 'live-step-label' }, t('phase_' + phase)),
-        index === current && live.since ? h('span', { class: 'live-step-time num muted' }, since(live)) : null,
-      ];
-      return h('li', {
-        key: phase, class: ['live-step', { 'is-done': index < current, 'is-current': index === current }],
-        'aria-current': index === current ? 'step' : null,
-      }, result || active ? h('button', {
-        class: 'live-step-action', type: 'button',
-        title: t(result ? 'lastMatchResult' : 'backToCurrentMatch'),
-        'aria-label': t(result ? 'lastMatchResult' : 'backToCurrentMatch'),
-        onClick: () => store.merge('liveUi', { view: result ? 'result' : 'current' }),
-      }, content) : content);
-    }));
+    PHASES.map((phase, index) => h('li', {
+      key: phase, class: ['live-step', { 'is-done': index < current, 'is-current': index === current }],
+      'aria-current': index === current ? 'step' : null,
+    },
+    h('span', { class: 'live-step-mark', 'aria-hidden': 'true' }, index < current ? icon('check', 'icon-sm') : String(index + 1)),
+    h('span', { class: 'live-step-label' }, t('phase_' + phase)),
+    index === current && live.since ? h('span', { class: 'live-step-time num muted' }, since(live)) : null)));
 }
 
 function sideCard(state, live, { id, summary, board, tone, label, hidden, internal }) {
@@ -56,8 +50,9 @@ function sideCard(state, live, { id, summary, board, tone, label, hidden, intern
   const name = liveNameOf(state, live, id) || t(hidden ? 'opponentHidden' : 'liveNameUnavailable');
   const row = board || {};
   return h('div', { class: ['duel-side', 'duel-side-' + tone] },
-    avatar({ name, src: profile?.avatar || summary?.avatar, size: 'lg' }),
+    dossierLink(id, avatar({ name, src: profile?.avatar || summary?.avatar, size: 'lg', dev: isDeveloper(id) }), { nested: true }),
     h('span', { class: 'caps duel-side-label' }, label),
+    devBadge(id),
     id ? h('a', { class: 'duel-name ellipsis', title: t('openDossier'), href: routeHash('player', id) }, name) : h('strong', { class: 'duel-name ellipsis', title: name }, name),
     h('span', { class: 'num duel-rank' }, !(row.rank ?? summary?.rank) && Number.isFinite(row.score)
       ? t('pointsN', { count: row.score }) : rankText(row.rank ?? summary?.rank, row.score ?? summary?.score)),
@@ -85,25 +80,140 @@ function duel(state, live) {
       h('strong', { class: 'duel-chance num' }, chance !== null ? percent(chance) : intel.loading ? '…' : '—'),
       chance !== null ? h('div', { class: 'duel-bar', role: 'img', 'aria-label': t('chanceBar', { you: percent(chance), them: percent(1 - chance) }) },
         h('span', { class: 'duel-bar-you', style: { '--value': String(chance) } })) : null,
-      stake ? h('div', { class: 'duel-stakes num' },
-        h('span', { class: 'tone-win', title: t('stakeWinHint') }, signed(stake.win)),
-        h('span', { class: 'muted' }, ' / '),
-        h('span', { class: 'tone-loss', title: t('stakeLossHint') }, signed(-stake.loss)),
-        hint(t('stakeHint'), t('aboutData'))) : null,
+      stake ? stakeLines(stake, board[own]?.score ?? ownerRating(state).score) : null,
       live.map ? chip(live.map, { icon: 'map' }) : null,
       intel.chance_basis ? h('small', { class: 'muted' }, t(intel.chance_basis === 'internal' ? 'basisInternal' : 'basisScore')) : null),
     sideCard(state, live, { id: opponentId, summary: intel.opponent, board: (opponentId ? board[opponentId] : null) || loggedScore, tone: 'them', label: t('opponent'), hidden: !opponentId, internal: opponentId ? intel.internal?.[opponentId] ?? intel.opponent?.internal_rating : null }));
 }
 
+/** What the game means for your score: "Win +19 → 4 318", "Loss −13 → 4 286". */
+function stakeLines(stake, score) {
+  const after = value => Number.isFinite(score) ? h('span', { class: 'stake-after' }, '→ ' + number(score + value)) : null;
+  return h('div', { class: 'duel-stakes' },
+    h('div', { class: 'stake-row', title: t('stakeWinHint') },
+      h('span', { class: 'muted' }, t('stakeWin')), h('strong', { class: 'num tone-win' }, signed(stake.win)), after(stake.win)),
+    h('div', { class: 'stake-row', title: t('stakeLossHint') },
+      h('span', { class: 'muted' }, t('stakeLoss')), h('strong', { class: 'num tone-loss' }, signed(-stake.loss)), after(-stake.loss)),
+    hint(t('stakeHint'), t('aboutData')));
+}
+
+const HABITS = [
+  { id: 'first_weapon', kind: 'time', better: 'low' },
+  { id: 'apm', kind: 'int', better: 'high' },
+  { id: 'dpm', kind: 'int', better: 'high' },
+  { id: 'floated_metal_pm', kind: 'int', better: 'low' },
+];
+
+function habitNote(habit, his, mine) {
+  if (!Number.isFinite(his) || !Number.isFinite(mine) || !mine) return null;
+  if (habit.id === 'first_weapon') {
+    const gap = Math.round(mine - his);
+    if (Math.abs(gap) < 5) return t('habitSameTime');
+    return t(gap > 0 ? 'habitEarlier' : 'habitLater', { value: Math.abs(gap) });
+  }
+  const pct = Math.round((his - mine) / mine * 100);
+  if (Math.abs(pct) < 10) return t('habitSame');
+  return t(pct > 0 ? 'habitMore' : 'habitLess', { value: Math.abs(pct) });
+}
+
+/** At commander select: what this opponent usually picks, builds and how fast he plays. */
+function expectPanel(state, live) {
+  const id = live.opponent?.steam_id;
+  if (!id) return null;
+  const own = live.self_id || ownerId(state);
+  const theirs = state.dossiers[id], mine = own ? state.dossiers[own] : null;
+  if (!theirs) queueMicrotask(() => loadDossier(id));
+  if (own && !mine) queueMicrotask(() => loadDossier(own));
+  const style = theirs?.data?.style;
+  const his = theirs?.data?.averages?.duel || {}, yours = mine?.data?.averages?.duel || {};
+  const name = liveNameOf(state, live, id) || t('opponent');
+  // Your own note about this opponent, right before the game.
+  const note = state.app.player_notes?.[id];
+  const noteLine = note ? h('p', { class: 'expect-note' }, icon('note', 'icon-sm'), h('span', null, note)) : null;
+  if (!style?.games) {
+    return panel({ title: t('expectTitle'), caption: name, className: 'expect-panel',
+      children: [noteLine, h('p', { class: 'panel-empty' }, t(theirs?.loading || !theirs ? 'intelLoading' : 'expectEmpty'))] });
+  }
+  const picks = style.commanders.reduce((sum, row) => sum + row[1], 0) || 1;
+  return panel({
+    title: t('expectTitle'), caption: t('expectCaption', { name, count: style.games }), className: 'expect-panel',
+    children: [noteLine, h('div', { class: 'expect' },
+      h('div', null,
+        h('h4', { class: 'caps expect-head' }, t('expectCommanders')),
+        h('ul', { class: 'pick-list' }, style.commanders.slice(0, 4).map(([slug, count, wins]) => h('li', { key: slug, class: 'pick' },
+          h('div', { class: 'pick-head' }, h('strong', null, commanderLabel(state, slug)),
+            h('span', { class: 'num muted' }, t('pickCount', { count, wins }))),
+          meter(count / picks, 'accent'))))),
+      h('div', null,
+        h('h4', { class: 'caps expect-head' }, t('expectHabits')),
+        h('ul', { class: 'habit-list' }, HABITS.filter(habit => Number.isFinite(his[habit.id])).map(habit => h('li', { key: habit.id, class: 'habit' },
+          h('span', null, t('metric_' + habit.id)),
+          h('strong', { class: 'num' }, formatMetric(habit.kind, his[habit.id])),
+          h('small', { class: 'muted' }, habitNote(habit, his[habit.id], yours[habit.id]) || '')))),
+        style.builds.length ? [
+          h('h4', { class: 'caps expect-head' }, t('expectBuilds')),
+          h('div', { class: 'build-chips' }, style.builds.slice(0, 6).map(([device]) => chip(deviceName(device, getLanguage())))),
+        ] : null))],
+  });
+}
+
+/** This match's map: your record, theirs, and which commanders win here. */
+function mapPanel(state, live) {
+  if (!live.map) return null;
+  const base = live.map.replace(/ 1v1$/i, '').toLowerCase();
+  const meta = state.mapMeta?.[live.map];
+  if (!meta) queueMicrotask(() => loadMapMeta(live.map));
+  const own = live.self_id || ownerId(state);
+  const games = state.matches.filter(match => (match.map || '').replace(/ 1v1$/i, '').toLowerCase() === base);
+  const wins = games.filter(match => outcome(match, own) === 'win').length;
+  const losses = games.filter(match => outcome(match, own) === 'loss').length;
+  const his = mapRecord(live.intel?.opponent, live.map);
+  const record = (w, l) => w + l ? `${w}–${l} · ${percent(w / (w + l))}` : t('noMapRecord');
+  const rows = meta?.data?.commanders || [];
+  const sides = (meta?.data?.games || 0) * 2 || 1;
+  return panel({
+    title: t('thisMap'), caption: live.map, className: 'map-panel',
+    children: [
+      h('dl', { class: 'scout-facts' },
+        h('div', null, h('dt', { class: 'caps' }, t('mapYou')), h('dd', { class: 'num' }, record(wins, losses))),
+        h('div', null, h('dt', { class: 'caps' }, t('mapThem')), h('dd', { class: 'num' }, his ? record(his.wins || 0, his.losses || 0) : t('noMapRecord')))),
+      h('h4', { class: 'caps expect-head' }, t('mapCommanders')),
+      rows.length ? h('ul', { class: 'pick-list' }, rows.slice(0, 5).map(([slug, count, won]) => h('li', { key: slug, class: 'pick' },
+        h('div', { class: 'pick-head' }, h('strong', null, commanderLabel(state, slug)),
+          h('span', { class: 'num muted' }, t('mapPick', { share: percent(count / sides), rate: percent(count ? won / count : 0) }))),
+        meter(count ? won / count : 0, count && won / count >= 0.5 ? 'win' : 'loss'))))
+        : h('p', { class: 'panel-empty' }, t(meta?.loading || !meta ? 'intelLoading' : 'mapCommandersEmpty')),
+      meta?.data?.games ? h('small', { class: 'muted' }, t('mapGamesBasis', { count: meta.data.games })) : null,
+    ],
+  });
+}
+
+/** While Forts searches: the players waiting in open ranked rooms are the likely opponents. */
+function queuePanel(state) {
+  const players = state.app.ranked_queue?.players || [];
+  if (players.length) queueMicrotask(() => loadProfiles(players.slice(0, 8).map(player => player.steam_id)));
+  return panel({
+    title: t('likelyOpponents'), caption: t('likelyOpponentsCaption'), className: 'queue-panel',
+    children: players.length ? h('ul', { class: 'opponent-list' }, players.slice(0, 8).map(player => {
+      const name = nameOf(player.steam_id, state) || player.name || 'Steam ' + player.steam_id.slice(-6);
+      return h('li', { key: player.steam_id },
+        h('a', { class: 'opponent-row', href: routeHash('player', player.steam_id) },
+          avatar({ name, src: state.profiles[player.steam_id]?.avatar, size: 'xs' }),
+          h('span', { class: 'ellipsis' }, name), devBadge(player.steam_id, { compact: true }),
+          player.score !== null && player.score !== undefined ? h('span', { class: 'num muted queue-score' }, number(player.score)) : null));
+    })) : h('p', { class: 'panel-empty' }, t('queueListEmpty')),
+  });
+}
+
 function formatValue(row, value) {
   if (value === null || value === undefined) return '—';
   if (row.kind === 'rate') return percent(value);
-  if (row.kind === 'signed') return (value > 0 ? '+' : value < 0 ? '−' : '') + Math.abs(value).toLocaleString(undefined, { maximumFractionDigits: 1 });
-  if (row.kind === 'pct') return t('topPctValue', { value: value.toLocaleString(undefined, { maximumFractionDigits: 1 }) });
+  if (row.kind === 'signed') return (value > 0 ? '+' : value < 0 ? '−' : '') + number(Math.abs(value), { maximumFractionDigits: 1 });
+  if (row.kind === 'pct') return t('topPctValue', { value: number(value, { maximumFractionDigits: 1 }) });
   return number(Math.round(value));
 }
 
-function comparison(live) {
+function comparison(state, live) {
   const intel = live.intel || {};
   const own = live.self_id;
   const opponentId = live.opponent?.steam_id;
@@ -115,7 +225,10 @@ function comparison(live) {
   if (intel.loading && !rows.length) body = h('p', { class: 'panel-empty' }, t('intelLoading'));
   else if (!rows.length) body = h('p', { class: 'panel-empty' }, live.fortstools?.enabled ? t('intelEmpty') : t('intelNeedsFortsTools'));
   else {
-    body = h('ul', { class: 'versus-list' }, rows.map(row => h('li', { key: row.id, class: 'versus-row' },
+    const all = state.liveUi?.allRows;
+    const ordered = [...rows].sort((x, y) => Math.abs((y.share ?? 0.5) - 0.5) - Math.abs((x.share ?? 0.5) - 0.5));
+    const shown = all ? rows : ordered.slice(0, 4);
+    body = [h('ul', { class: 'versus-list' }, shown.map(row => h('li', { key: row.id, class: 'versus-row' },
       h('span', { class: ['versus-value', 'num', { 'is-lead': row.leader === 'a' }] },
         row.leader === 'a' ? h('span', { class: 'versus-lead', 'aria-label': t('leads') }, '▲') : null,
         formatValue(row, row.a), row.noteA ? h('small', { class: 'muted' }, row.noteA) : null),
@@ -124,11 +237,14 @@ function comparison(live) {
         h('span', { class: 'versus-bar', 'aria-hidden': 'true' }, h('span', { class: 'versus-bar-a', style: { '--value': String(row.share) } }))),
       h('span', { class: ['versus-value', 'versus-value-b', 'num', { 'is-lead': row.leader === 'b' }] },
         row.noteB ? h('small', { class: 'muted' }, row.noteB) : null, formatValue(row, row.b),
-        row.leader === 'b' ? h('span', { class: 'versus-lead', 'aria-label': t('leads') }, '▲') : null))));
+        row.leader === 'b' ? h('span', { class: 'versus-lead', 'aria-label': t('leads') }, '▲') : null)))),
+      rows.length > 4 ? h('div', { class: 'panel-more' }, button({
+        label: all ? t('showBiggestGaps') : t('showAllRows', { count: rows.length }), variant: 'ghost', size: 'sm',
+        onClick: () => store.merge('liveUi', { allRows: !all }) })) : null];
   }
   return panel({
     title: t('efficiency'), className: 'versus-panel',
-    caption: score.total ? t('edgeCaption', { a: score.a, b: score.b, count: score.total }) : t('efficiencyCaption'),
+    caption: score.total ? t('edgeCaption', { a: score.a, b: score.b, count: score.total }) + (rows.length > 4 && !state.liveUi?.allRows ? ' · ' + t('biggestGaps') : '') : t('efficiencyCaption'),
     children: body,
   });
 }
@@ -210,7 +326,6 @@ function scouting(state, live) {
           h('div', { class: 'bar-item-body' }, meter(rate ?? 0, rate === null ? 'neutral' : rate >= 0.5 ? 'loss' : 'win'),
             h('span', { class: 'num' }, rate !== null ? percent(rate) : '—')));
       })) : null,
-      id ? h('small', { class: 'muted mono' }, id) : null,
     ],
   });
 }
@@ -218,10 +333,10 @@ function scouting(state, live) {
 function sourceNote(live) {
   const source = live.opponent?.source;
   const text = source ? t('source_' + source) : t('source_none');
-  return h('p', { class: 'live-source muted' },
+  // How the opponent was found is a footnote; the size of the token book is detail for the tooltip.
+  return h('p', { class: 'live-source muted', title: t('tokensKnown', { count: live.tokens_known || 0 }) },
     icon(live.opponent?.confidence === 'probable' ? 'help' : 'info', 'icon-sm'),
-    h('span', null, text),
-    h('span', null, ' · ' + t('tokensKnown', { count: live.tokens_known || 0 })));
+    h('span', null, text));
 }
 
 function idle(state, live) {
@@ -267,13 +382,14 @@ function lastResult(state, live) {
   if (replay) queueMicrotask(() => loadReplay(replay));
   const otherId = live.opponent?.steam_id;
   const name = liveNameOf(state, live, otherId);
-  const metrics = ['apm', 'cpm', 'dpm', 'damage_ratio'];
   const analysed = entry?.data;
-  return panel({
+  return [panel({
     title: t('lastMatchResult'), caption: name ? t('liveVs', { name }) : live.map,
     className: 'last-match-result',
-    actions: replay ? h('a', { class: 'btn btn-secondary btn-sm', href: routeHash('replay', analysed?.key || replay) },
-      icon('activity', 'icon-sm'), t('openAnalysis')) : null,
+    actions: replay ? [
+      button({ label: t('watchInForts'), icon: 'play', variant: 'ghost', size: 'sm', onClick: () => watchReplay({ key: analysed?.key || replay }) }),
+      h('a', { class: 'btn btn-secondary btn-sm', href: routeHash('replay', analysed?.key || replay) }, icon('activity', 'icon-sm'), t('openAnalysis')),
+    ] : null,
     children: [
       finishedBanner(state, live),
       h('p', { class: 'muted result-meta' }, [
@@ -281,50 +397,44 @@ function lastResult(state, live) {
           ? t('lengthValue', { value: formatMetric('time', live.duration) }) : null,
         live.finished_at ? dateCompact(new Date(live.finished_at * 1000)) + ' · ' + time(new Date(live.finished_at * 1000)) : null,
       ].filter(Boolean).join(' · ')),
-      analysed ? h('div', { class: 'table-scroll' }, h('table', { class: 'data-table' },
-        h('thead', null, h('tr', null, h('th', { scope: 'col' }, t('player')),
-          metrics.map(key => h('th', { scope: 'col', class: 'num-col', title: t('metricHint_' + key) }, t('metric_' + key))))),
-        h('tbody', null, [...analysed.players].sort((a, b) =>
-          Number(b.steam_id === live.self_id) - Number(a.steam_id === live.self_id)).map(player => h('tr', { key: player.steam_id },
-          h('th', { scope: 'row' }, liveNameOf(state, live, player.steam_id) || player.name || t('liveNameUnavailable')),
-          metrics.map(key => h('td', { class: 'num-col num' },
-            formatMetric(key === 'damage_ratio' ? 'ratio' : 'int', player.metrics?.[key])))))))) : null,
+      replay && !analysed ? h('p', { class: 'muted result-pending' }, icon('activity', 'icon-sm'), t('resultAnalysing')) : null,
     ],
-  });
+  }), analysed ? insightsPanel(state, analysed) : null];
 }
 
 export function liveView(state, ctx) {
   const current = state.app.live_match;
   const saved = current?.last_match;
-  const view = state.liveUi?.view || 'auto';
-  const showResult = saved && (view === 'result' || current.phase === 'finished'
-    || ['off', 'idle', 'lobby'].includes(current.phase) || (view === 'auto' && current.phase === 'queue'));
-  const live = showResult ? saved : current;
-  if (!live || !live.ranked || !['queue', 'select', 'loading', 'playing', 'finished'].includes(live.phase)) return idle(state, live);
-  if (showResult) {
-    const active = ['queue', 'select', 'loading', 'playing'].includes(current.phase);
-    return h('div', { class: 'live' },
-      stepper(live, current, true),
-      active ? h('div', { class: 'last-match-current muted' },
-        h('span', null, t('phase_' + current.phase)),
-        button({ label: t('backToCurrentMatch'), variant: 'ghost', size: 'sm',
-          onClick: () => store.merge('liveUi', { view: 'current' }) })) : null,
-      lastResult(state, live));
+  const running = !!current?.ranked && ACTIVE.includes(current.phase);
+  // Between games (and when the game is closed) the last result is the screen.
+  if (!running) {
+    if (saved?.ranked) return h('div', { class: 'live' }, stepper(saved), lastResult(state, saved));
+    if (!current || !current.ranked || current.phase !== 'finished') return idle(state, current);
+    if (!current.opponent) return [finishedBanner(state, current), idle(state, current)];
   }
-  if (live.phase === 'finished' && !live.opponent) return [finishedBanner(state, live), idle(state, live)];
+  const live = current;
+  const searching = live.phase === 'queue' && !live.opponent;
   return h('div', { class: 'live' },
-    stepper(live, current, false),
+    stepper(live),
     live.phase === 'finished' ? finishedBanner(state, live) : null,
-    live.phase === 'queue' && !live.opponent
-      ? h('section', { class: 'panel live-searching', role: 'status' },
-        h('span', { class: 'live-pulse', 'aria-hidden': 'true' }),
-        h('div', null, h('strong', null, t('searchingTitle')), h('p', { class: 'muted' }, t(live.hosting ? 'searchingHost' : 'searchingJoin'))))
+    searching
+      ? [
+        h('section', { class: 'panel live-searching', role: 'status' },
+          h('span', { class: 'live-pulse', 'aria-hidden': 'true' }),
+          h('div', null, h('strong', null, t('searchingTitle')), h('p', { class: 'muted' }, t(live.hosting ? 'searchingHost' : 'searchingJoin')))),
+        h('div', { class: 'live-grid' }, queuePanel(state),
+          h('div', { class: 'live-side' }, sessionPanel(state, ctx, currentSession(state.matches, ownerId(state))))),
+      ]
       : [
         duel(state, live),
         live.phase === 'playing' ? battleConnection(live) : null,
-        h('div', { class: 'live-grid' }, comparison(live), h('div', { class: 'live-side' }, headToHead(state, live), scouting(state, live))),
+        h('div', { class: 'live-grid' },
+          h('div', { class: 'live-main' }, expectPanel(state, live), mapPanel(state, live), comparison(state, live)),
+          h('div', { class: 'live-side' }, headToHead(state, live), scouting(state, live))),
       ],
-    sourceNote(live));
+    // While searching, the game you just played stays right below.
+    searching && saved?.ranked ? lastResult(state, saved) : null,
+    searching ? null : sourceNote(live));
 }
 
 export const liveActive = state => ACTIVE.includes(state.app.live_match?.phase) && !!state.app.live_match?.ranked;

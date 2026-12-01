@@ -22,6 +22,9 @@ ENEMY = '76561197960265730'
 OTHER = '76561197960265731'
 ALTERNATE = '76561197960265732'
 NAMES = {SELF: 'Northwind', ENEMY: 'Ironclad', OTHER: 'Win', ALTERNATE: 'Frostline'}
+# The real Matchroom author: the demo shows how the developer badge looks.
+DEVELOPER_ID = '76561198310546409'
+NAMES[DEVELOPER_ID] = 'Matchroom Dev'
 # Fictional opponents: (steam id, name, rank, score, chance that Northwind wins).
 RIVALS = [
     (ENEMY, 'Ironclad', 18, 4910, .52),
@@ -33,6 +36,9 @@ RIVALS = [
     ('76561197960265737', 'Aster', 47, 4400, .62),
 ]
 NAMES.update({steam_id: name for steam_id, name, *_ in RIVALS})
+# Lobby friends of the demo casual games keep their names when their profiles load.
+from demo_live import FRIEND_BASE_ID, FRIENDS  # noqa: E402
+NAMES.update({str(FRIEND_BASE_ID + index): name for index, name in enumerate(FRIENDS)})
 MAPS = ['Stalactites 1v1', 'Foundry 1v1', 'High Seas 1v1', 'Canyon Clash 1v1', 'Siege 1v1']
 COMMANDERS = ['commander-da-speed-demon', 'commander-da-overclocker', 'commander-ee-marksman',
               'commander-cf-phantom', 'commander-iba-turtle', 'commander-ee-fireman', 'commander-bpo-seep']
@@ -117,6 +123,10 @@ class DemoHistory:
         self.config = {'enabled': True, 'folders': ['Демопапка / Forts / replays']}
         # The named players, results and ratings are deliberately fictional.
         self.records, self.final_score = build_records(current_season())
+        # One example note, so the archive shows what notes look like.
+        self.records[2]['note'] = 'Ушёл в шахты на второй минуте — давить раньше'
+        self.player_notes = {ENEMY: 'Рашит миномётами с первой минуты — сразу ставь мешки и зенитку',
+                             '76561197960265733': 'Сильно играет от обороны; на Stalactites давит лазерами — держи броню на верху'}
 
     def active_season(self):
         return current_season()
@@ -127,12 +137,16 @@ class DemoHistory:
                      'owner_steam_id': self.owner_steam_id, 'owner_mode': self.owner_mode,
                      'accounts': list(self.known_accounts), 'hidden_accounts': sorted(self.hidden),
                      'active_season': current_season(),
+                     'owner_rank_gap': {'rank': 65, 'score': 4299, 'status': 'ok', 'leader_above': {'rank': 64, 'score': 4311},
+                                        'points_to_overtake': 13, 'checked_at': None,
+                                        'milestones': {'1': 5620, '10': 5050, '20': 4760, '50': 4430}},
                      'season_end': season_end_date(current_season()).isoformat(),
                      'language': self.language, 'watch': copy.deepcopy(self.config),
                      'status': {'scanning': False, 'errors': []}, 'onboarding_complete': True,
                      'owner_last_rating': None}
             if str(since) != str(self.revision):
                 state['matches'] = self.matches()
+                state['player_notes'] = dict(self.player_notes)
             return state
 
     def matches(self):
@@ -194,6 +208,33 @@ class DemoHistory:
 
     def set_onboarding_complete(self, complete):
         pass
+
+    def set_player_note(self, steam_id, note):
+        if not isinstance(steam_id, str) or not steam_id.isdigit() or len(steam_id) != 17 or not isinstance(note, str):
+            raise ValueError('Некорректная заметка об игроке.')
+        note = ' '.join(note.split())[:500]
+        with self.lock:
+            if note:
+                self.player_notes[steam_id] = note
+            else:
+                self.player_notes.pop(steam_id, None)
+            self.revision += 1
+        return note
+
+    def set_note(self, match_id, note):
+        if not isinstance(match_id, str) or not isinstance(note, str):
+            raise ValueError('Некорректная заметка.')
+        note = ' '.join(note.split())[:500]
+        with self.lock:
+            record = next((r for r in self.records if r['match_id'] == match_id), None)
+            if not record:
+                raise ValueError('Матч не найден в архиве.')
+            if note:
+                record['note'] = note
+            else:
+                record.pop('note', None)
+            self.revision += 1
+        return note
 
     def encounters(self, own_id, opponent_id, exclude=None):
         matches = []
@@ -258,21 +299,45 @@ class DemoRadar:
         self.checked_at = datetime.now().timestamp()
 
     def snapshot(self, owner_id=''):
+        now = self.checked_at
         tiers = ['fpl', 'top20', 'top80']
+        extra = {name: str(int(SELF) + index + 20) for index, name in enumerate(RADAR_EXTRA)}
+        # Every state the radar knows: one search, two who just played each other, a fresh win, someone in Forts.
+        evidence = {extra['Ember']: 'queue', ENEMY: 'recent', extra['Lighthouse']: 'recent', extra['Quarry']: 'recent',
+                    OTHER: 'playing', extra['Gale']: 'playing'}
+        events = [
+            {'steam_id': ENEMY, 'before_score': 4910, 'score': 4936, 'before_rank': 18, 'rank': 17, 'detected_at': now - 180},
+            {'steam_id': extra['Lighthouse'], 'before_score': 5187, 'score': 5209, 'before_rank': 3, 'rank': 2, 'detected_at': now - 260},
+            {'steam_id': extra['Quarry'], 'before_score': 5184, 'score': 5167, 'before_rank': 3, 'rank': 4, 'detected_at': now - 235},
+            {'steam_id': OTHER, 'before_score': 3159, 'score': 3141, 'before_rank': 121, 'rank': 123, 'detected_at': now - 420},
+            {'steam_id': extra['Talon'], 'before_score': 4870, 'score': 4894, 'before_rank': 21, 'rank': 18, 'detected_at': now - 3 * 3600},
+            {'steam_id': extra['Anvil'], 'before_score': 5060, 'score': 5041, 'before_rank': 10, 'rank': 11, 'detected_at': now - 3 * 3600 + 50},
+            {'steam_id': extra['Cinder'], 'before_score': 4959, 'score': 4978, 'before_rank': 15, 'rank': 14, 'detected_at': now - 26 * 3600},
+            {'steam_id': extra['Sundown'], 'before_score': 5251, 'score': 5230, 'before_rank': 1, 'rank': 1, 'detected_at': now - 27 * 3600},
+        ]
+        for event in events:
+            event['delta'] = event['score'] - event['before_score']
+        last = {event['steam_id']: event['detected_at'] for event in reversed(events)}
+        last.update({extra['Ember']: now - 2 * 3600, extra['Gale']: now - 5 * 3600, extra['Rampart']: now - 3 * 86400,
+                     extra['Keystone']: now - 9 * 86400})
+        recent = {event['steam_id']: event for event in events if now - event['detected_at'] <= 600}
         rows = [{'steam_id': steam_id, 'name': name, 'tier': 'fpl' if rank <= 20 else 'top80', 'rank': rank - 1,
-                 'score': points + 26, 'evidence': 'recent' if steam_id == ENEMY else 'playing' if steam_id == OTHER else 'unknown'}
-                for steam_id, name, rank, points, _chance in RIVALS]
+                 'score': points + 26} for steam_id, name, rank, points, _chance in RIVALS]
         for index, name in enumerate(RADAR_EXTRA):
-            rows.append({'steam_id': str(int(SELF) + index + 20), 'name': name, 'tier': tiers[index % 3],
-                         'rank': index + 1 + (index > 7), 'score': 5230 - index * 21, 'evidence': 'unknown'})
+            rows.append({'steam_id': extra[name], 'name': name, 'tier': tiers[index % 3],
+                         'rank': index + 1 + (index > 7), 'score': 5230 - index * 21})
+        for row in rows:
+            row.update(evidence=evidence.get(row['steam_id'], 'unknown') if self.enabled else 'unknown',
+                       recent_change=recent.get(row['steam_id']), last_active_at=last.get(row['steam_id']))
+        moves = {extra['Lighthouse']: 1, extra['Quarry']: -1, extra['Anvil']: -1, ENEMY: 1}
+        top = [dict(row, rank_change=moves.get(row['steam_id'], 0), new_entry=row['steam_id'] == extra['Talon'])
+               for row in sorted((p for p in rows if p['rank'] <= 20), key=lambda p: p['rank'])[:20]]
+        # Finished games by hour: quiet mornings, a peak in the evening.
+        hours = [3, 2, 1, 1, 0, 0, 1, 2, 4, 5, 3, 2, 3, 6, 8, 9, 11, 14, 19, 24, 27, 22, 15, 7]
         return {'status': 'ok' if self.enabled else 'disabled', 'enabled': self.enabled, 'notify': self.notify,
-                'season': current_season(), 'checked_at': self.checked_at, 'level': 'recent' if self.enabled else 'unknown',
-                'players': rows, 'top': sorted((p for p in rows if p['rank'] <= 20),
-                                               key=lambda p: p['rank'])[:20] if self.enabled else [],
-                'events': [{'steam_id': ENEMY, 'delta': 26, 'before_score': 4910, 'score': 4936,
-                            'detected_at': self.checked_at - 180},
-                           {'steam_id': OTHER, 'delta': -18, 'before_score': 3159, 'score': 3141,
-                            'detected_at': self.checked_at - 420}]}
+                'season': current_season(), 'checked_at': now, 'level': 'queue' if self.enabled else 'unknown',
+                'players': rows, 'top': top if self.enabled else [], 'top_checked_at': now if self.enabled else None,
+                'events': events, 'hours': hours}
 
 
 class DemoLobbies:
@@ -280,6 +345,7 @@ class DemoLobbies:
         self.mode = 'live'
         self.notify = False
         self.favorites = []
+        self.favorite_hosts = []
         self.checked_at = datetime.now(timezone.utc).isoformat()
 
     def snapshot(self):
@@ -287,7 +353,7 @@ class DemoLobbies:
         samples = [{'at': (now - timedelta(seconds=300 - i * 60)).isoformat(), 'players': value}
                    for i, value in enumerate([1, 1, 2, 3, 3, 4])]
         rows = []
-        names = ['Vanilla Plus | Тренировка 2v2', 'Northwind’s room', 'Evening artillery', 'Vanilla+ Last stand', 'Ванила плюс | Private practice',
+        names = ['Vanilla Plus | Тренировка 4v4', 'Northwind’s room', 'Evening artillery', 'Vanilla+ Last stand', 'Ванила плюс | Private practice',
                  'A quiet valley', 'Ranked duel', 'Open fort', 'Комната Win']
         for index, name in enumerate(names):
             players = [4, 2, 3, 4, 1, None, 1, 2, 3][index]
@@ -299,16 +365,30 @@ class DemoLobbies:
                         'UnchangedSeconds': 0, 'Gains': 3, 'Losses': 0}
             if index == 5:
                 activity = {'SampleCount': 0, 'Samples': [], 'NetChange': 0, 'CoverageSeconds': 0}
+            # Hosts you know: lobby friends from casual games, ranked rivals, a radar player and a stranger.
+            host_id, host = [(str(FRIEND_BASE_ID + 8), 'Tidewater'), (SELF, 'Northwind'), (str(FRIEND_BASE_ID + 4), 'Saltmarsh'),
+                             (str(int(SELF) + 21), 'Lighthouse'), (ENEMY, 'Ironclad'), ('76561197960299999', 'Wanderer'),
+                             (ENEMY, 'Ironclad'), (ALTERNATE, 'Frostline'), (OTHER, 'Win')][index]
             rows.append({'id': str(109775242275369180 + index), 'name': name,
-                         'map': ['Stalactites 2v2', 'Foundry 1v1', 'High Seas 2v2'][index % 3],
-                         'host': ['Northwind', 'Ironclad', 'Frostline'][index % 3],
-                         'owner_id': SELF if index == 1 else ENEMY,
+                         'map': {8: 'Dueling Vipers 4v4', 6: 'Pillars 3v3', 2: 'Foundry 1v1'}.get(maximum, ['Stalactites 2v2', 'High Seas 2v2'][index % 2]),
+                         'host': host, 'owner_id': host_id,
                          'players': players, 'max_players': maximum,
                          'free_slots': None if maximum is None else maximum - players,
                          'ranked': index == 6, 'in_progress': index == 3,
                          'password': True if index == 4 else None if index == 5 else False,
                          'own': index == 1, 'host_afk': index == 8,
                          'watchable': index == 3, 'activity': activity})
+        # Open ranked rooms: their hosts are the players searching for a ranked match.
+        rows[6].update(map='Foundry 1v1', rank_score=4410)
+        for offset, (steam_id, host, score, map_name) in enumerate((
+                ('76561197960265733', 'Stonebridge', 5040, 'Stalactites 1v1'),
+                ('76561197960265735', 'Crosswind', 4580, 'High Seas 1v1'),
+                (DEVELOPER_ID, 'Matchroom Dev', 4720, 'Siege 1v1'))):
+            rows.append({'id': str(109775242275369190 + offset), 'name': 'Ranked duel', 'map': map_name,
+                         'host': host, 'owner_id': steam_id, 'players': 1, 'max_players': 2, 'free_slots': 1,
+                         'ranked': True, 'in_progress': False, 'password': False, 'own': False, 'host_afk': False,
+                         'watchable': False, 'rank_score': score,
+                         'activity': {'SampleCount': 0, 'Samples': [], 'NetChange': 0, 'CoverageSeconds': 0}})
         fresh = self.mode == 'live'
         for row in rows:
             row['can_join'] = fresh and not row['own']
@@ -317,7 +397,8 @@ class DemoLobbies:
         return {'status': {'live': 'ok', 'manual': 'manual', 'stale': 'stale', 'error': 'error', 'empty': 'ok'}[self.mode],
                 'game_running': self.mode != 'manual', 'steam_running': self.mode != 'error',
                 'fresh': fresh or self.mode == 'empty', 'manual': self.mode == 'manual', 'checked_at': self.checked_at,
-                'busy': False, 'notify': self.notify, 'favorites': list(self.favorites), 'self_id': SELF,
+                'busy': False, 'notify': self.notify, 'favorites': list(self.favorites),
+                'favorite_hosts': list(self.favorite_hosts), 'self_id': SELF,
                 'lobbies': [] if self.mode == 'empty' else rows, 'notification_sequence': 0, 'new_names': [],
                 'message': 'Демо: Steam недоступен / Demo: Steam unavailable' if self.mode == 'error' else ''}
 
@@ -331,8 +412,15 @@ class DemoLobbies:
     def refresh(self, once=False):
         return self.scenario('manual' if once else 'live')
 
-    def configure(self, notify=None, favorite=None, forget_last=False):
+    def configure(self, notify=None, favorite=None, forget_last=False, favorite_host=None):
         from lobby_service import LobbyService
+        if favorite_host is not None:
+            if not LobbyService.valid_host(favorite_host):
+                raise ValueError('Invalid host Steam ID')
+            if favorite_host in self.favorite_hosts:
+                self.favorite_hosts.remove(favorite_host)
+            else:
+                self.favorite_hosts.append(favorite_host)
         if notify is not None:
             if not isinstance(notify, bool):
                 raise ValueError('Invalid notification setting')
@@ -369,11 +457,15 @@ def create_demo_server(port=0, window_mode=False):
         from demo_live import DemoLive, DemoCasual
         from demo_players import build_demo_players
         casual = DemoCasual(SELF)
-        players = build_demo_players(history, casual, SELF)
+        # Places and scores as the demo radar shows them, so a dossier never contradicts it.
+        ranks = {steam_id: (rank - 1, points + 26) for steam_id, _name, rank, points, _chance in RIVALS}
+        ranks.update({str(int(SELF) + index + 20): (index + 1 + (index > 7), 5230 - index * 21) for index in range(len(RADAR_EXTRA))})
+        ranks[SELF] = (65, 4299)
+        players = build_demo_players(history, casual, SELF, ranks=ranks, season=current_season())
         stone = next(row for row in RIVALS if row[1] == 'Stonebridge')
         live = DemoLive(history, SELF, stone[0], stone[1], stone[2], stone[3],
                         own=(owner_rank(history.final_score), history.final_score))
-        server = make_server([], history=history, radar=radar, lobbies=DemoLobbies(), app_version='next-0.14.0-demo',
+        server = make_server([], history=history, radar=radar, lobbies=DemoLobbies(), app_version=__import__('version').APP_VERSION + '-demo',
                              port=port, window_mode=window_mode, notifier=notifier,
                              live=live, casual=casual, players=players)
         return server, patches

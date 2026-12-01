@@ -110,7 +110,8 @@ def _epoch(stamp):
         return time.time()
 
 
-def build_demo_players(history, casual, self_id):
+def build_demo_players(history, casual, self_id, ranks=None, season=44):
+    """`ranks` maps Steam IDs to (place, score), so dossiers agree with the radar."""
     db = PlayerDB(tempfile.gettempdir(), database=':memory:', owner=lambda: self_id, enabled=lambda: False)
     records = []
     for match in history.matches():
@@ -128,8 +129,10 @@ def build_demo_players(history, casual, self_id):
     now = time.time()
     for steam_id in ranked_ids:
         internal = rng.randint(1050, 1450)
+        place, score = (ranks or {}).get(steam_id, (rng.randint(5, 200), internal + 3040))
         for step in range(12):
-            db.record_board(44, {steam_id: {'rank': rng.randint(5, 200), 'score': internal + 3040,
+            # The newest row is the place the radar shows; older rows drift towards it.
+            db.record_board(season, {steam_id: {'rank': place + (11 - step), 'score': score - (11 - step) * 6,
                                             'details': {'internal': internal, 'wins': 10 + step, 'losses': 4 + step // 3,
                                                         'last_match': int(now - 3600 * (12 - step)),
                                                         'opponents': rng.sample([x for x in ranked_ids if x != steam_id], min(6, len(ranked_ids) - 1))}}},

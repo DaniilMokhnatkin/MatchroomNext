@@ -33,6 +33,16 @@ class RadarTests(unittest.TestCase):
         self.sample(1060, 4327, 42, 15)
         self.assertEqual([e['delta'] for e in self.radar.snapshot(now=1060)['events']], [7])
 
+    def test_last_activity_and_hours_come_from_finished_games(self):
+        import time as clock
+        self.sample(1000, 4320, 41, 15)
+        self.sample(1030, 4345, 42, 15)
+        snapshot = self.radar.snapshot(now=1030)
+        row = next(p for p in snapshot['players'] if p['steam_id'] == PLAYER)
+        self.assertEqual(row['last_active_at'], 1030)
+        self.assertEqual(sum(snapshot['hours']), 1)
+        self.assertEqual(snapshot['hours'][clock.localtime(1030).tm_hour], 1)
+
     def test_cached_top_is_not_current_after_a_failed_or_expired_read(self):
         self.sample(1000, 4320, 41, 15)
         self.assertEqual(len(self.radar.snapshot(now=1000)['top']), 1)

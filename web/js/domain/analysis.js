@@ -1,4 +1,7 @@
 // Match analysis metrics shared by the replay and dossier screens.
+import { number } from '../lib/i18n.js';
+
+const fixed = digits => ({ minimumFractionDigits: digits, maximumFractionDigits: digits });
 
 // Order is the column order. `better` drives colours of deviations from a player's norm.
 export const METRICS = [
@@ -14,14 +17,15 @@ export const METRICS = [
 
 export function formatMetric(kind, value) {
   if (value === null || value === undefined || Number.isNaN(value)) return '—';
-  if (kind === 'ratio') return value >= 10 ? Math.round(value) + '×' : value.toFixed(value >= 1 ? 1 : 2) + '×';
-  if (kind === 'dec') return value.toFixed(1);
+  // Decimals and thousands follow the app language: 3 653 and 4,5 in Russian.
+  if (kind === 'ratio') return value >= 10 ? number(Math.round(value)) + '×' : number(value, fixed(value >= 1 ? 1 : 2)) + '×';
+  if (kind === 'dec') return number(value, fixed(1));
   if (kind === 'time') {
     const total = Math.round(value);
     return Math.floor(total / 60) + ':' + String(total % 60).padStart(2, '0');
   }
   if (kind === 'pct') return Math.round(value * 100) + '%';
-  return Math.round(value).toLocaleString();
+  return number(Math.round(value));
 }
 
 /** Tone of a deviation: good means better than the player's norm. */

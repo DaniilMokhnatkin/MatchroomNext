@@ -87,6 +87,7 @@ class PlayerDB:
         self.clock = clock
         self.lock = threading.RLock()
         self.db = sqlite3.connect(database or (self.directory / 'players.sqlite3'), check_same_thread=False)
+        self.last_rating = {}
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS analyses (key TEXT PRIMARY KEY, file TEXT, path TEXT, played REAL,
                 ranked INTEGER, mode TEXT, map TEXT, data TEXT NOT NULL);
@@ -161,37 +162,48 @@ class PlayerDB:
             self.status.update(scanning=bool(todo), pending=pending)
         added = 0
         from concurrent.futures import ThreadPoolExecutor, as_completed
-        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-            for start in range(0, len(todo), WORKERS * 4):
-                if self.stop_event.is_set():
-                    break
-                chunk = todo[start:start + WORKERS * 4]
-                futures = {pool.submit(self._prepare, path): (key, path, stat) for _mtime, key, path, stat in chunk}
-                for future in as_completed(futures):
-                    key, path, stat = futures[future]
-                    try:
-                        result = future.result()
-                        if not unchanged_replay(path, stat):
+        try:
+            with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+                for start in range(0, len(todo), WORKERS * 4):
+                    if self.stop_event.is_set():
+                        break
+                    chunk = todo[start:start + WORKERS * 4]
+                    futures = {pool.submit(self._prepare, path): (key, path, stat) for _mtime, key, path, stat in chunk}
+                    for future in as_completed(futures):
+                        key, path, stat = futures[future]
+                        try:
+                            result = future.result()
+                            if not unchanged_replay(path, stat):
+                                continue
+                            self._store(key, path, *result)
+                            added += 1
+                        except FileNotFoundError:
                             continue
-                        self._store(key, path, *result)
-                        added += 1
-                    except FileNotFoundError:
-                        continue
-                    except RuntimeError as exc:
-                        # The analyser itself is missing: stop, never mark files as failed.
-                        with self.lock:
-                            self.status.update(available=False, scanning=False, error=str(exc))
-                        return added
-                    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-                        if not unchanged_replay(path, stat):
-                            continue
-                        with self.lock:
-                            self.db.execute('INSERT OR REPLACE INTO failed VALUES (?,?)', (key, str(exc)[:200]))
-                            self.db.commit()
-                            self.status['errors'] += 1
-                        self.known.add(key)
-                with self.lock:
-                    self.status.update(pending=max(0, pending - start - len(chunk)), analysed=len(self.known))
+                        except RuntimeError as exc:
+                            # The analyser itself is missing: stop, never mark files as failed.
+                            with self.lock:
+                                self.status.update(available=False, scanning=False, error=str(exc))
+                            return added
+                        except TimeoutExpired:
+                            # Too slow on this PC right now; retried after the next start instead of every scan.
+                            logging.warning('Replay analysis timed out: %s', path.name)
+                            with self.lock:
+                                self.status['errors'] += 1
+                            self.known.add(key)
+                        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+                            if not unchanged_replay(path, stat):
+                                continue
+                            with self.lock:
+                                self.db.execute('INSERT OR REPLACE INTO failed VALUES (?,?)', (key, str(exc)[:200]))
+                                self.db.commit()
+                                self.status['errors'] += 1
+                            self.known.add(key)
+                    with self.lock:
+                        self.status.update(pending=max(0, pending - start - len(chunk)), analysed=len(self.known))
+        except BaseException:
+            with self.lock:
+                self.status.update(scanning=False)
+            raise
         with self.lock:
             self.status.update(scanning=False, pending=pending - len(todo), analysed=len(self.known))
         return added
@@ -261,10 +273,13 @@ class PlayerDB:
                 if not STEAM_ID.match(str(sid)) or not isinstance(row, dict):
                     continue
                 details = row.get('details') if isinstance(row.get('details'), dict) else None
-                self.db.execute('INSERT OR IGNORE INTO ratings VALUES (?,?,?,?,?,?,?,?,?)',
-                                (sid, round(observed_at), 'steam', season, row.get('rank'), row.get('score'),
-                                 details and details.get('internal'), details and details.get('wins'),
-                                 details and details.get('losses')))
+                values = (season, row.get('rank'), row.get('score'), details and details.get('internal'),
+                          details and details.get('wins'), details and details.get('losses'))
+                # The radar reads the same boards every 30 s: keep a row only when something moved.
+                if self.last_rating.get(sid) != values:
+                    self.db.execute('INSERT OR IGNORE INTO ratings VALUES (?,?,?,?,?,?,?,?,?)',
+                                    (sid, round(observed_at), 'steam', *values))
+                    self.last_rating[sid] = values
                 if details:
                     self.db.execute('INSERT OR REPLACE INTO board VALUES (?,?,?,?)',
                                     (sid, season, observed_at, json.dumps(dict(details, rank=row.get('rank'), score=row.get('score')))))
@@ -360,6 +375,11 @@ class PlayerDB:
                                    (steam_id,)).fetchall()
         return [{'name': r[0], 'first_seen': r[1], 'last_seen': r[2]} for r in rows]
 
+    def replay_path(self, key):
+        with self.lock:
+            row = self.db.execute('SELECT path FROM analyses WHERE key=?', (str(key),)).fetchone()
+        return Path(row[0]) if row and row[0] and Path(row[0]).is_file() else None
+
     def find_key(self, file_name):
         with self.lock:
             row = self.db.execute('SELECT key FROM analyses WHERE file=? ORDER BY played DESC LIMIT 1', (file_name,)).fetchone()
@@ -371,8 +391,9 @@ class PlayerDB:
         norms = self.norms(steam_id, rows)
         with self.lock:
             board = self.db.execute('SELECT season, observed_at, data FROM board WHERE steam_id=?', (steam_id,)).fetchone()
-            ratings = self.db.execute('SELECT observed_at, source, season, rank, score, internal, wins, losses FROM ratings '
-                                      'WHERE steam_id=? ORDER BY observed_at', (steam_id,)).fetchall()
+            ratings = self.db.execute('SELECT observed_at, source, season, rank, score, internal, wins, losses FROM ('
+                                      'SELECT * FROM ratings WHERE steam_id=? ORDER BY observed_at DESC LIMIT 400'
+                                      ') ORDER BY observed_at', (steam_id,)).fetchall()
             together = {}
             if owner and owner != steam_id:
                 for key, side in self.db.execute('SELECT key, side FROM appearances WHERE steam_id=?', (owner,)):
@@ -411,7 +432,76 @@ class PlayerDB:
                                                                'floated_energy_pm', 'devices_lost_pm', 'first_weapon')}
                          for cls in ('duel', 'team')},
             'maps': self._maps(games), 'matches': games[:300],
+            'style': self.style(steam_id),
         }
+
+    STYLE_GAMES = 80
+
+    def style(self, steam_id):
+        """How a player usually plays 1v1, from every replay Next analysed with them.
+
+        Commanders they pick (with wins) and the devices their fort builds most.
+        """
+        with self.lock:
+            rows = self.db.execute(
+                'SELECT a.side, a.won, n.data FROM appearances a JOIN analyses n ON n.key = a.key '
+                "WHERE a.steam_id=? AND a.mode='1v1' ORDER BY a.played DESC LIMIT ?",
+                (steam_id, self.STYLE_GAMES)).fetchall()
+        commanders, builds, games = {}, {}, 0
+        for side, won, raw in rows:
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                continue
+            games += 1
+            slug = (data.get('commanders') or {}).get(str(side))
+            if slug:
+                row = commanders.setdefault(slug, [slug, 0, 0])
+                row[1] += 1
+                row[2] += 1 if won else 0
+            for team in data.get('teams') or []:
+                if team.get('side') != side:
+                    continue
+                for name, count in team.get('top_builds') or []:
+                    row = builds.setdefault(name, [name, 0, 0])
+                    row[1] += count
+                    row[2] += 1
+        return {
+            'games': games,
+            'commanders': sorted(([slug, picks, wins] for slug, picks, wins in commanders.values()), key=lambda r: -r[1])[:6],
+            # Devices built in the most games first, then by how many.
+            'builds': sorted(([name, total, seen] for name, total, seen in builds.values()), key=lambda r: (-r[2], -r[1]))[:6],
+        }
+
+    def map_commanders(self, map_name, limit=400):
+        """Commander picks and wins on one map across the analysed 1v1 games."""
+        if not isinstance(map_name, str) or not map_name.strip():
+            return {'map': map_name, 'games': 0, 'commanders': []}
+        # The log names a map "Hillfort", replays and lobbies may say "Hillfort 1v1".
+        base = map_name.strip().removesuffix(' 1v1')
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT data FROM analyses WHERE mode='1v1' AND lower(map) IN (lower(?), lower(?)) "
+                'ORDER BY played DESC LIMIT ?', (base, base + ' 1v1', limit)).fetchall()
+        picks, games = {}, 0
+        for (raw,) in rows:
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                continue
+            chosen = data.get('commanders') or {}
+            if not chosen:
+                continue
+            games += 1
+            winner = data.get('winner_side')
+            for side, slug in chosen.items():
+                if not slug:
+                    continue
+                row = picks.setdefault(slug, [slug, 0, 0])
+                row[1] += 1
+                row[2] += 1 if winner and str(winner) == str(side) else 0
+        return {'map': map_name, 'games': games,
+                'commanders': sorted(picks.values(), key=lambda r: -r[1])[:8]}
 
     @staticmethod
     def _maps(games):

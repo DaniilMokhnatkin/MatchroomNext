@@ -252,6 +252,9 @@ class RankedRadar:
                   and row.get('season') in (None, self.season) and row.get('password') is False
                   } if lobby_state.get('game_running') and lobby_state.get('fresh') else set()
         top_ids = {p['steam_id'] for p in top}
+        # When each player last finished a ranked game the radar saw (any time this season).
+        last_seen = dict(self.db.execute('SELECT steam_id, MAX(detected_at) FROM events WHERE season=? AND verified=1 '
+                                         'GROUP BY steam_id', (self.season,)))
         latest = {}
         for event in self.db.execute('''SELECT id,steam_id,before_score,score,before_rank,rank,detected_at,since
                                         FROM events WHERE season=? AND verified=1
@@ -280,7 +283,7 @@ class RankedRadar:
                          'rank': rating.get('rank') if rating_fresh else None,
                          'score': rating.get('score') if rating_fresh else None,
                          'rating_checked_at': rating.get('rating_checked_at'), 'current_top': current_top, 'in_forts': playing,
-                         'evidence': evidence, 'recent_change': recent})
+                         'evidence': evidence, 'recent_change': recent, 'last_active_at': last_seen.get(sid)})
         order = {'queue': 0, 'recent': 1, 'playing': 2, 'unknown': 3}
         return sorted(rows, key=lambda row: (TIER_ORDER[row['tier']], order[row['evidence']],
                                             row['rank'] or 999999, row['name'].casefold(), row['steam_id']))
@@ -343,10 +346,15 @@ class RankedRadar:
                      for tier in TIER_ORDER]
             next(t for t in tiers if t['id'] == 'current').update(
                 count=len(top), active_count=sum(p['current_top'] for p in alerts))
+            # Finished ranked games of watched players by local hour: when the strong ones play.
+            hours = [0] * 24
+            for (detected_at,) in self.db.execute('SELECT detected_at FROM events WHERE season=? AND verified=1',
+                                                  (self.season,)):
+                hours[time.localtime(detected_at).tm_hour] += 1
             events = []
             for row in self.db.execute('''SELECT id,steam_id,before_score,score,before_rank,rank,detected_at,since
                                           FROM events WHERE season=? AND verified=1
-                                          ORDER BY id DESC LIMIT 40''', (self.season,)):
+                                          ORDER BY id DESC LIMIT 60''', (self.season,)):
                 events.append({'id': row[0], 'steam_id': row[1], 'before_score': row[2], 'score': row[3],
                                'delta': row[3] - row[2], 'before_rank': row[4], 'rank': row[5],
                                'detected_at': row[6], 'since': row[7]})
@@ -361,7 +369,7 @@ class RankedRadar:
                     'interval': POLL_SECONDS, 'recent_seconds': RECENT_SECONDS,
                     'historical_count': len(self.roster), 'seasons': [40, 41, 42, 43], 'level': level,
                     'danger': danger, 'tiers': tiers, 'roster_updated_at': self.roster_updated_at,
-                    'players': players, 'top': top, 'events': events, 'notification': notification,
+                    'players': players, 'top': top, 'events': events, 'hours': hours, 'notification': notification,
                     'sources': self.sources, 'message': self.message}
 
     def refresh(self):
@@ -405,7 +413,7 @@ class RankedRadar:
                 sid, generation = self.next_presence_id(), self.season
                 if sid and not self.stop.is_set() and self.enabled and forts_running():
                     from steam_data import profile
-                    value = profile(sid, force=True)
+                    value = profile(sid, force=True, background=True)
                     if (value.get('presence_checked_at') and not value.get('throttled')
                             and forts_running() and self.enabled and generation == self.season):
                         self.ingest_profiles({sid: value})

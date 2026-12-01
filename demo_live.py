@@ -9,7 +9,8 @@ from efficiency import efficiency, win_chance
 from live_match import head_to_head
 
 LOBBY_MAPS = ['Ziggurat 4v4', 'Pillars 3v3', 'Mini Bastions 2v2', 'Cliffside 4v4', 'Dueling Vipers 4v4',
-              'Stalactites 2v2', 'Heavy Assault 4v4', 'Bombard 2v2']
+              'Stalactites 2v2', 'Heavy Assault 4v4', 'Bombard 2v2', 'Highlands 3v3', 'Foundry 1v1', 'Siege 1v1']
+FRIEND_BASE_ID = 76561197960270000
 FRIENDS = ['Lantern', 'Copperhead', 'Driftwood', 'Marlin', 'Saltmarsh', 'Kestrel', 'Bramble', 'Oakheart',
            'Tidewater', 'Ridgeback', 'Sparrow', 'Hollow', 'Pike', 'Juniper']
 
@@ -98,13 +99,14 @@ class DemoCasual:
         games = []
         for index in range(160):
             size = rng.choice([2, 2, 3, 4, 4, 4, 1])
-            game_map = rng.choice(LOBBY_MAPS) if size > 1 else rng.choice(['Foundry 1v1', 'Siege 1v1'])
+            # The map always fits the mode, as in Forts lobbies.
+            game_map = rng.choice([name for name in LOBBY_MAPS if name.endswith(f'{size}v{size}')])
             my_side = rng.choice([1, 2])
             players = [{'name': 'Northwind', 'steam_id': self_id, 'side': my_side, 'role': 'self'}]
             pool = rng.sample(range(len(FRIENDS)), min(len(FRIENDS), size * 2 - 1))
             for slot, friend in enumerate(pool):
                 side = my_side if slot < size - 1 else 3 - my_side
-                players.append({'name': FRIENDS[friend], 'steam_id': str(76561197960270000 + friend),
+                players.append({'name': FRIENDS[friend], 'steam_id': str(FRIEND_BASE_ID + friend),
                                 'side': side, 'role': 'ally' if side == my_side else 'opponent'})
             roll = rng.random()
             result = 'unknown' if roll < .1 else 'win' if roll < .66 else 'loss'

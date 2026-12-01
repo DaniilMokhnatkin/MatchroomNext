@@ -31,10 +31,10 @@ table { border-collapse: collapse; width: 100%; }
 
 * { scrollbar-width: thin; scrollbar-color: var(--bg-5) transparent; }
 
-h1, h2, h3 { font-family: var(--font-display); font-weight: 600; letter-spacing: .01em; }
+h1, h2, h3 { font-family: var(--font-heading); font-weight: 600; letter-spacing: var(--tracking-tight); }
 
 /* Typography helpers */
-.num { font-family: var(--font-display); font-variant-numeric: tabular-nums; }
+.num { font-family: var(--font-display); font-variant-numeric: tabular-nums; letter-spacing: 0; }
 /* Small label: sentence case, readable size. (Class name kept from the earlier all-caps style.) */
 .caps {
   font-size: var(--text-xs);

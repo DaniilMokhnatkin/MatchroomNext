@@ -174,7 +174,7 @@ def parse_replay(data: bytes, filename: str = "replay.fwr", my_id: str | None = 
     if my_id:
         local = next((p for p in players if p["steam_id"] == my_id), None)
         if local is None:
-            warnings.append("Указанный Steam ID не найден: нельзя определить ваших соперников.")
+            warnings.append("Указанный Steam ID не найден: нельзя определить твоих соперников.")
     else:
         local = next((p for p in players if p["client_id"] == local_id), None)
     for player in players:

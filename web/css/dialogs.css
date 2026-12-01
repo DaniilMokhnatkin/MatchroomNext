@@ -5,7 +5,7 @@
 }
 .modal[open] { animation: modal-in var(--base) var(--ease); }
 @keyframes modal-in { from { opacity: 0; transform: translateY(8px) scale(.985); } }
-.modal::backdrop { background: rgb(5 7 9 / .72); }
+.modal::backdrop { background: var(--backdrop); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
 .modal-sm { width: min(440px, calc(100vw - 32px)); }
 .modal-lg { width: min(680px, calc(100vw - 32px)); }
 .modal-inner { display: flex; flex-direction: column; max-height: inherit; }
