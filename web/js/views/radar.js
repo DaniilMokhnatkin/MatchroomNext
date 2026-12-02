@@ -1,5 +1,5 @@
 // Ranked radar: who among strong players shows confirmed activity, and what it means for you.
-import { h } from '../lib/dom.js';
+import { h, s } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
 import { routeHash } from '../lib/router.js';
 import { t, number, signed, percent, time, ago, dayLabel } from '../lib/i18n.js';
@@ -88,6 +88,31 @@ function recordText(row) {
   return row ? h('span', { class: 'num' }, h('span', { class: 'tone-win' }, number(row.wins)), ' – ', h('span', { class: 'tone-loss' }, number(row.losses))) : h('span', { class: 'dim' }, '—');
 }
 
+/** Where a player sits on the scope: a stable angle from their id, closer to the centre the stronger. */
+function blipOf(player) {
+  // FNV-1a: neighbouring Steam IDs still land far apart.
+  let hash = 2166136261;
+  for (const char of String(player.steam_id)) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619) >>> 0;
+  const turn = (hash % 10000) / 10000;
+  const radius = { fpl: 18, top20: 27, top80: 36, current: 31 }[player.tier] ?? 38;
+  const angle = turn * 2 * Math.PI;
+  return { x: 50 + radius * Math.sin(angle), y: 50 - radius * Math.cos(angle), turn };
+}
+
+/** The status beacon: a sweeping scope; each active player is a blip that lights up as the beam passes. */
+function radarScope(level, active, off) {
+  return h('div', { class: ['radar-scope', { 'is-off': off }], 'data-level': off ? 'unknown' : level, 'aria-hidden': 'true' },
+    s('svg', { viewBox: '0 0 100 100' },
+      [16, 30, 44].map(r => s('circle', { class: 'scope-ring', cx: 50, cy: 50, r })),
+      s('line', { class: 'scope-cross', x1: 50, y1: 4, x2: 50, y2: 96 }),
+      s('line', { class: 'scope-cross', x1: 4, y1: 50, x2: 96, y2: 50 })),
+    h('span', { class: 'radar-sweep' }),
+    active.slice(0, 10).map(player => {
+      const blip = blipOf(player);
+      return h('span', { class: 'scope-blip', style: { '--x': blip.x.toFixed(1) + '%', '--y': blip.y.toFixed(1) + '%', '--t': blip.turn.toFixed(3) } });
+    }));
+}
+
 function playerLink(state, player) {
   return h('span', { class: 'radar-player' },
     h('a', { class: 'link', href: routeHash('player', player.steam_id), title: t('openDossier') }, player.name || player.steam_id),
@@ -102,7 +127,7 @@ function signalLine(player) {
     return [chip(t(change.delta >= 0 ? 'recentWon' : 'recentLost', { delta: signed(change.delta) }), { tone: change.delta >= 0 ? 'win' : 'loss', dot: true }),
       h('small', { class: 'muted' }, since(change.detected_at))];
   }
-  return [chip(evidenceText(player.evidence), { tone: EVIDENCE_TONE[player.evidence], dot: true })];
+  return [chip(evidenceText(player.evidence), { tone: EVIDENCE_TONE[player.evidence], dot: true, className: player.evidence === 'recent' ? '' : 'is-live' })];
 }
 
 function activeCard(state, player, records) {
@@ -130,7 +155,7 @@ function statusPanel(state, records) {
   if (active.some(p => !state.profiles[p.steam_id])) queueMicrotask(() => loadProfiles(active.slice(0, 12).map(p => p.steam_id)));
   return h('section', { class: 'status-panel panel', 'data-tone': head.tone },
     h('div', { class: 'status-main' },
-      h('span', { class: 'status-beacon', 'aria-hidden': 'true' }, icon('radar', 'icon-lg')),
+      radarScope(head.level, active, head.paused),
       h('div', { class: 'status-text', 'aria-live': 'polite' },
         h('h2', null, head.title),
         h('p', null, head.hint)),
@@ -171,7 +196,7 @@ function rosterTable(state, players, paused, records) {
           h('td', { class: 'num-col' }, h('span', { class: 'radar-place num' },
             h('span', null, player.rank ? '№ ' + number(player.rank) : '—'),
             player.score !== null && player.score !== undefined ? h('small', { class: 'muted' }, number(player.score)) : null)),
-          h('td', null, evidence === 'unknown' ? h('span', { class: 'dim' }, '—') : chip(evidenceText(evidence), { tone: EVIDENCE_TONE[evidence], dot: true })),
+          h('td', null, evidence === 'unknown' ? h('span', { class: 'dim' }, '—') : chip(evidenceText(evidence), { tone: EVIDENCE_TONE[evidence], dot: true, className: evidence === 'recent' ? '' : 'is-live' })),
           h('td', { class: 'muted radar-last' }, player.last_active_at ? lastSeen(player.last_active_at) : h('span', { class: 'dim' }, '—')),
           h('td', { class: 'num-col' }, player.steam_id === own ? h('span', { class: 'dim' }, '—') : recordText(records.get(player.steam_id))));
       }))),
@@ -244,7 +269,7 @@ function hoursPanel(state) {
       h('div', { class: 'hour-chart', role: 'img', 'aria-label': windows ? t('hoursBusy', { from: hourText(windows.busy.from), to: hourText(windows.busy.to), share: percent(windows.busy.share) }) : t('strongHours') },
         hours.map((count, hour) => h('span', {
           class: ['hour-bar', { 'is-busy': inWindow(hour, windows?.busy), 'is-quiet': inWindow(hour, windows?.quiet) }], key: hour,
-          style: { '--h': String(count / max) }, title: hourText(hour) + ' · ' + t('hourGames', { count }),
+          style: { '--h': String(count / max), '--i': String(hour) }, title: hourText(hour) + ' · ' + t('hourGames', { count }),
         }))),
       h('div', { class: 'hour-axis num muted', 'aria-hidden': 'true' }, [0, 6, 12, 18].map(hour => h('span', { key: hour }, hourText(hour)))),
       windows ? h('p', { class: 'hours-note' },

@@ -164,6 +164,19 @@ function eventText(event, labels) {
 }
 
 /** "The main thing": why the game went the way it did, in four quick reads. */
+/** Where "Main points" will be while the replay is read: same place, same height. */
+export function insightsPlaceholder() {
+  return panel({
+    title: t('insightsTitle'), caption: t('resultAnalysing'), className: 'insights-panel is-loading',
+    children: h('div', { class: 'insights' },
+      h('div', null, skeleton(5)),
+      h('div', null, h('div', { class: 'insights-chart-slot' }), skeleton(2))),
+  });
+}
+
+/** Still worth waiting for: not asked yet, being read, or queued for analysis. */
+export const replayPending = entry => !entry || entry.loading || entry.error === 'pending';
+
 export function insightsPanel(state, data) {
   const found = matchInsights(data, ownerId(state));
   if (!found) return null;

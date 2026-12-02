@@ -9,6 +9,7 @@ import {
 } from './app/controller.js';
 import { appView } from './views/shell.js';
 import { stepMatch, matchAction } from './views/matches.js';
+import { startMotion } from './lib/motion.js';
 
 const boot = JSON.parse(document.getElementById('boot').textContent || '{}');
 setToken(boot.token);
@@ -16,6 +17,7 @@ setLanguage(boot.language || 'ru');
 store.set({ boot });
 
 const root = document.getElementById('app');
+startMotion();
 
 const fileInput = document.createElement('input');
 fileInput.type = 'file';

@@ -121,7 +121,7 @@ function hero(state, data) {
       h('div', { class: 'dossier-name' }, h('h2', null, name), devBadge(data.steam_id)),
       strong || live ? h('div', { class: 'dossier-badges' },
         strong && ['fpl', 'top20', 'top80', 'current'].includes(strong.tier) ? h('span', { class: 'tier-pill', 'data-tier': strong.tier, title: t('hostOnRadar') }, tierText(strong.tier)) : null,
-        live ? chip(t(live[0]), { tone: live[1], dot: true }) : null) : null,
+        live ? chip(t(live[0]), { tone: live[1], dot: true, className: strong.evidence === 'recent' ? '' : 'is-live' }) : null) : null,
       others.length ? h('p', { class: 'muted' }, t('alsoKnownAs', { names: others.join(', ') })) : null,
       h('p', { class: 'muted mono' }, data.steam_id),
       h('div', { class: 'dossier-links' },

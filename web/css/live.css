@@ -28,8 +28,27 @@
 .last-match-result .panel-title h2 { white-space: nowrap; }
 
 /* Searching */
-.live-searching { display: flex; align-items: center; gap: var(--sp-5); padding: var(--sp-6); }
+.live-searching { display: flex; flex-direction: row; align-items: center; gap: var(--sp-5); padding: var(--sp-6); }
 .live-searching p { margin: var(--sp-1) 0 0; }
+.live-searching-text { flex: 1; min-width: 0; }
+.arcade-open { flex: none; }
+
+/* Waiting-room arcade */
+.arcade-panel .panel-body { display: grid; gap: var(--sp-3); }
+.arcade-games { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--sp-2); }
+.arcade-game {
+  display: grid; gap: 2px; padding: var(--sp-2) var(--sp-3); border: 1px solid var(--line-2); border-radius: var(--radius-sm);
+  background: var(--well); text-align: left; transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
+}
+.arcade-game strong { font-size: var(--text-sm); font-weight: 600; }
+.arcade-game small { font-size: var(--text-2xs); }
+.arcade-game:hover { border-color: var(--line-3); background: var(--hover); }
+.arcade-game.is-active { border-color: var(--accent-line); background: var(--accent-softer); }
+.arcade-game.is-active strong { color: var(--accent); }
+.arcade-stage { position: relative; height: 340px; border-radius: var(--radius-md); overflow: hidden; background: #0b0e12; box-shadow: inset 0 0 0 1px var(--line-2); }
+.arcade-canvas { display: block; width: 100%; height: 340px; outline: none; cursor: crosshair; touch-action: none; }
+.arcade-canvas:focus-visible { box-shadow: inset 0 0 0 2px var(--accent-line); }
+@media (max-width: 760px) { .arcade-games { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .live-pulse { position: relative; width: 14px; height: 14px; flex: none; border-radius: 50%; background: var(--accent); }
 .live-pulse::after {
   content: ""; position: absolute; inset: -6px; border-radius: 50%; border: 2px solid var(--accent-line);

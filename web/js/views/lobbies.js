@@ -104,12 +104,10 @@ function occupancy(row) {
   return (row.players ?? '—') + ' / ' + (row.max_players ?? '—');
 }
 
-function slotsText(row, fresh = true) {
+function slotsText(row) {
   if (row.free_slots === null || row.free_slots === undefined) return t('slotsUnknown');
   if (isWatchable(row)) return t(row.in_progress ? 'lobbyInProgress' : 'lobbyFull');
-  // A forecast from an old or one-off snapshot would be a guess about the past.
-  const forecast = fresh ? fillForecast(row) : null;
-  return t('slotsFree', { count: row.free_slots }) + (forecast ? ' · ' + t('fillIn', { time: duration(forecast.seconds) }) : '');
+  return t('slotsFree', { count: row.free_slots });
 }
 
 function historyBlock(row) {
@@ -151,7 +149,7 @@ function lobbyRow(state, row, { own = false } = {}) {
   const chips = [];
   if (own) chips.push(chip(t('ownLobby'), { tone: 'accent' }));
   if (isNew) chips.push(chip(t('newRoom'), { tone: 'win' }));
-  if (forecast?.soon) chips.push(chip(t('startSoon'), { tone: 'accent', icon: 'flame' }));
+  if (forecast?.soon) chips.push(chip(t('startSoon'), { tone: 'accent', icon: 'flame', className: 'is-soon' }));
   if (row.ranked === true) chips.push(chip(t('lobbyRanked'), { tone: 'info' }));
   if (row.password === true) chips.push(chip(t('password'), { icon: 'lock' }));
   else if (row.password === null || row.password === undefined) chips.push(chip(t('accessUnknown')));
@@ -170,7 +168,9 @@ function lobbyRow(state, row, { own = false } = {}) {
       h('div', { class: 'lobby-slots' },
         h('span', { class: 'num lobby-count' }, occupancy(row)),
         meter(fill, watchable ? 'neutral' : 'accent'),
-        h('small', { class: ['muted', { 'tone-accent': !!forecast }] }, slotsText(row, fresh)),
+        h('small', { class: 'muted' }, slotsText(row)),
+        // Its own line: the free seats and the forecast never squeeze into one.
+        forecast ? h('small', { class: 'lobby-forecast' }, t('fillIn', { time: duration(forecast.seconds) })) : null,
         h('small', { class: 'muted lobby-activity-note' }, activityText(row, lobbies))),
       h('div', { class: 'lobby-activity' },
         sparkline(samples, { max: row.max_players, tone: isNew ? 'win' : 'accent' }),
@@ -207,7 +207,7 @@ function rankedRow(state, row) {
           devBadge(id, { compact: true })),
         h('span', { class: 'lobby-chips' },
           strong ? h('span', { class: 'tier-pill', 'data-tier': strong.tier }, tierText(strong.tier)) : null,
-          chip(t('rankedSearching'), { tone: 'loss', dot: true }),
+          chip(t('rankedSearching'), { tone: 'loss', dot: true, className: 'is-live' }),
           // Your record against them stays visible even when the activity column is hidden.
           known?.ranked
             ? chip(t('knownRanked', { wins: known.ranked.wins, losses: known.ranked.losses }), { tone: 'info', icon: 'trophy', title: t('knownRankedHint') })

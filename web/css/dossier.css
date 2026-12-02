@@ -55,6 +55,9 @@
 .norm-note[data-tone="win"] .num { color: var(--win); }
 .norm-note[data-tone="loss"] .num { color: var(--loss); }
 @media (max-width: 1000px) { .insights { grid-template-columns: 1fr; } }
+/* The placeholder takes the room the real block will need. */
+.insights-panel.is-loading .panel-body { min-height: 260px; }
+.insights-chart-slot { height: 120px; margin-bottom: var(--sp-3); border-radius: var(--radius-sm); background: var(--well); }
 
 /* Tables of per-game numbers */
 .table-scroll { overflow-x: auto; }

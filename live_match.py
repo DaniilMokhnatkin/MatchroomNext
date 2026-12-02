@@ -29,6 +29,10 @@ from pathlib import Path
 TOKEN = re.compile(r'^[0-9a-f]{16}$')
 STEAM_ID = re.compile(r'^[0-9]{17}$')
 ACTIVE = ('queue', 'select', 'loading', 'playing')
+# Joining a ranked lobby resolves in seconds; a join with no answer this long was abandoned.
+STALE_JOIN_SECONDS = 90
+# Forts hosts or joins right after the ranked screen opens; no attempt at all means it was left.
+STALE_SCREEN_SECONDS = 120
 
 
 def utc_timestamp(row, keys):
@@ -79,6 +83,8 @@ PATTERNS = [
     ('ranked_done', re.compile(r'^Quit: ranked match complete')),
     ('rejected', re.compile(r'^(?:HandleRankedDisconnect|rejecting match)')),
     ('leave', re.compile(r'^Leaving last lobby')),
+    # A click in the main menu ("MainMenu: Multiplayer"); the ranked search is over by then.
+    ('menu', re.compile(r'^MainMenu: (?!NotificationID)(\S+)')),
 ]
 
 
@@ -226,6 +232,24 @@ class LogParser:
         elif kind == 'leave':
             if m['phase'] in ('queue', 'lobby', 'select'):
                 self._phase('idle', now)
+        elif kind == 'menu':
+            if m['phase'] in ('queue', 'lobby') and not found[1].lower().startswith('rank'):
+                self.match = fresh_match(False, now)
+
+    def settle(self, now):
+        """Forget a ranked search that ended without a line saying so.
+
+        Cancelling while Forts is still connecting to someone's lobby leaves no
+        "Leaving last lobby" behind, and the screen would say "joining" forever.
+        """
+        m = self.match
+        if m['phase'] != 'queue' or m.get('lobby_id') or m.get('peers'):
+            return
+        joined, attempted = m.get('joined_at'), m.get('attempt_at')
+        if m['hosting'] is False and joined is not None and now - joined > STALE_JOIN_SECONDS:
+            self.match = fresh_match(False, now)
+        elif m['hosting'] is None and attempted is not None and now - attempted > STALE_SCREEN_SECONDS:
+            self.match = fresh_match(False, now)
 
 
 class LogFollower:
@@ -540,6 +564,7 @@ class LiveMatchService:
             except OSError:
                 logging.exception('Could not read the Forts log')
         parser = self.follower.parser
+        parser.settle(now)
         match = parser.match
         self_id = parser.self_id or (getattr(self.history, 'owner_steam_id', '') if self.history else '') or ''
         self._capture_finished(parser, path, self_id)

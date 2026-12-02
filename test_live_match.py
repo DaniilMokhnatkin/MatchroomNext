@@ -42,6 +42,46 @@ def feed(text, parser=None):
 
 
 class ParserTests(unittest.TestCase):
+    def test_an_abandoned_join_does_not_stay_a_search(self):
+        parser = feed('\n'.join(['Entering RankedMatchScreen', 'Connecting to lobby']))
+        self.assertEqual((parser.match['phase'], parser.match['hosting']), ('queue', False))
+        parser.settle(60)
+        self.assertEqual(parser.match['phase'], 'queue')          # still connecting
+        parser.settle(200)
+        self.assertEqual(parser.match['phase'], 'idle')
+
+    def test_a_join_that_reached_a_lobby_is_kept(self):
+        parser = feed('\n'.join(['Entering RankedMatchScreen', 'Connecting to lobby',
+                                 'Setting lobby 109775243006731928 game server 1']))
+        parser.settle(500)
+        self.assertEqual(parser.match['phase'], 'queue')
+
+    def test_hosting_and_waiting_is_a_real_search_however_long(self):
+        parser = feed('\n'.join(['Entering RankedMatchScreen', 'Creating Host: nameVisibility: 1, enableChat: 1',
+                                 'Please wait for a match']))
+        parser.settle(3600)
+        self.assertEqual(parser.match['phase'], 'queue')
+
+    def test_ranked_screen_left_without_any_attempt(self):
+        parser = feed('Entering RankedMatchScreen')
+        parser.settle(500)
+        self.assertEqual(parser.match['phase'], 'idle')
+
+    def test_main_menu_click_ends_the_search(self):
+        parser = feed('\n'.join(['Entering RankedMatchScreen', 'Connecting to lobby', 'MainMenu: NotificationID = 5']))
+        self.assertEqual(parser.match['phase'], 'queue')           # the id line alone says nothing
+        parser.feed('MainMenu: Multiplayer', 4)
+        self.assertEqual((parser.match['phase'], parser.match['ranked']), ('idle', False))
+        # A casual lobby afterwards is not mistaken for a ranked attempt.
+        parser.feed('Connecting to lobby', 5)
+        self.assertEqual((parser.match['phase'], parser.match['ranked']), ('lobby', False))
+
+    def test_a_main_menu_click_never_cuts_a_running_match(self):
+        parser = feed(HOST_LOG.split('All ranked players')[0])
+        self.assertEqual(parser.match['phase'], 'select')
+        parser.feed('MainMenu: Options', 99)
+        self.assertEqual(parser.match['phase'], 'select')
+
     def test_loading_ping_is_read_once_as_a_loading_measurement(self):
         parser = feed('Entering RankedMatchScreen\n'
                       '0: Northwind, Id 1, Team 2, PlayerLoading, join at 0, (Steam), SteamID 0, , Local 1, ping 0.083\n'

@@ -8,10 +8,11 @@ import { validSteamId, outcome } from '../domain/matches.js';
 import { liveNameOf, ownerId, ownerRating, openSettings, isDemo, loadReplay, watchReplay, loadDossier, loadMapMeta, store, nameOf, loadProfiles } from '../app/controller.js';
 import { deviceName } from '../domain/devices.js';
 import { currentSession } from '../domain/overview.js';
-import { insightsPanel } from './replay.js';
+import { insightsPanel, insightsPlaceholder, replayPending } from './replay.js';
+import { GAMES, mountArcade, selectGame, selectedGame, bestScores, focusArcade } from '../games/arcade.js';
 import { sessionPanel } from './overview.js';
 import { formatMetric } from '../domain/analysis.js';
-import { panel, avatar, chip, meter, emptyState, hint, button, externalLink } from '../ui/components.js';
+import { panel, avatar, chip, meter, emptyState, hint, button, externalLink, skeleton, iconButton } from '../ui/components.js';
 import { rankText, devBadge, commanderLabel, dossierLink } from './common.js';
 import { isDeveloper } from '../domain/matches.js';
 
@@ -73,7 +74,7 @@ function duel(state, live) {
   const board = intel.board || {};
   // Forts prints the opponent's score at launch even while the opponent stays hidden.
   const loggedScore = Number.isFinite(live.opponent_score) ? { score: live.opponent_score } : null;
-  return h('section', { class: 'duel panel' },
+  return h('section', { class: 'duel panel', key: 'duel:' + (opponentId || 'hidden') },
     sideCard(state, live, { id: own, summary: intel.self, board: board[own], tone: 'you', label: t('you'), internal: intel.internal?.[own] ?? intel.self?.internal_rating }),
     h('div', { class: 'duel-center' },
       h('span', { class: 'caps' }, t('winChance')),
@@ -131,8 +132,10 @@ function expectPanel(state, live) {
   const note = state.app.player_notes?.[id];
   const noteLine = note ? h('p', { class: 'expect-note' }, icon('note', 'icon-sm'), h('span', null, note)) : null;
   if (!style?.games) {
-    return panel({ title: t('expectTitle'), caption: name, className: 'expect-panel',
-      children: [noteLine, h('p', { class: 'panel-empty' }, t(theirs?.loading || !theirs ? 'intelLoading' : 'expectEmpty'))] });
+    const loading = theirs?.loading || !theirs;
+    return panel({ title: t('expectTitle'), caption: name, className: ['expect-panel', { 'is-loading': loading }],
+      children: [noteLine, loading ? h('div', { class: 'expect' }, h('div', null, skeleton(4)), h('div', null, skeleton(4)))
+        : h('p', { class: 'panel-empty' }, t('expectEmpty'))] });
   }
   const picks = style.commanders.reduce((sum, row) => sum + row[1], 0) || 1;
   return panel({
@@ -182,7 +185,7 @@ function mapPanel(state, live) {
         h('div', { class: 'pick-head' }, h('strong', null, commanderLabel(state, slug)),
           h('span', { class: 'num muted' }, t('mapPick', { share: percent(count / sides), rate: percent(count ? won / count : 0) }))),
         meter(count ? won / count : 0, count && won / count >= 0.5 ? 'win' : 'loss'))))
-        : h('p', { class: 'panel-empty' }, t(meta?.loading || !meta ? 'intelLoading' : 'mapCommandersEmpty')),
+        : meta?.loading || !meta ? skeleton(4) : h('p', { class: 'panel-empty' }, t('mapCommandersEmpty')),
       meta?.data?.games ? h('small', { class: 'muted' }, t('mapGamesBasis', { count: meta.data.games })) : null,
     ],
   });
@@ -376,6 +379,35 @@ function battleConnection(live) {
   });
 }
 
+/** Mini games while the ranked search runs; the screen drops them once an opponent is found. */
+function arcadePanel(state) {
+  const ui = state.liveUi;
+  if (!ui.arcade) return null;
+  const chosen = GAMES.some(game => game.id === ui.arcadeGame) ? ui.arcadeGame : GAMES[0].id;
+  if (selectedGame() !== chosen) selectGame(chosen);
+  // The stage is drawn empty and keeps its node between renders (data-sig);
+  // the one canvas of the session goes in right after this render.
+  queueMicrotask(() => {
+    const stage = document.querySelector('.arcade-stage');
+    if (stage) mountArcade(stage);
+  });
+  const best = bestScores();
+  const format = (game, value) => game.format ? game.format(value) : number(value);
+  return panel({
+    title: t('arcadeTitle'), caption: t('arcadeHint'), className: 'arcade-panel',
+    actions: iconButton({ icon: 'close', label: t('arcadeClose'), onClick: () => store.merge('liveUi', { arcade: false }) }),
+    children: [
+      h('div', { class: 'arcade-games', role: 'tablist', 'aria-label': t('arcadeTitle') }, GAMES.map(game => h('button', {
+        type: 'button', role: 'tab', key: game.id, class: ['arcade-game', { 'is-active': game.id === chosen }], 'aria-selected': String(game.id === chosen),
+        onClick: () => { store.merge('liveUi', { arcadeGame: game.id }); setTimeout(focusArcade, 30); },
+      },
+      h('strong', null, t(game.titleKey)),
+      h('small', { class: 'muted num' }, best[game.id] !== undefined ? t('arcadeBest', { value: format(game, best[game.id]) }) : t('arcadeNoBest'))))),
+      h('div', { class: 'arcade-stage', 'data-sig': 'arcade-stage' }),
+    ],
+  });
+}
+
 function lastResult(state, live) {
   const replay = live.result?.replay;
   const entry = replay ? state.replays[replay] : null;
@@ -399,7 +431,7 @@ function lastResult(state, live) {
       ].filter(Boolean).join(' · ')),
       replay && !analysed ? h('p', { class: 'muted result-pending' }, icon('activity', 'icon-sm'), t('resultAnalysing')) : null,
     ],
-  }), analysed ? insightsPanel(state, analysed) : null];
+  }), analysed ? insightsPanel(state, analysed) : replay && replayPending(entry) ? insightsPlaceholder() : null];
 }
 
 export function liveView(state, ctx) {
@@ -420,8 +452,15 @@ export function liveView(state, ctx) {
     searching
       ? [
         h('section', { class: 'panel live-searching', role: 'status' },
-          h('span', { class: 'live-pulse', 'aria-hidden': 'true' }),
-          h('div', null, h('strong', null, t('searchingTitle')), h('p', { class: 'muted' }, t(live.hosting ? 'searchingHost' : 'searchingJoin')))),
+          h('span', { class: 'sonar', 'aria-hidden': 'true' },
+            h('span', { class: 'sonar-ring' }), h('span', { class: 'sonar-ring' }), h('span', { class: 'sonar-ring' }),
+            h('span', { class: 'sonar-core' }, icon('radar'))),
+          h('div', { class: 'live-searching-text' }, h('strong', null, t('searchingTitle')), h('p', { class: 'muted' }, t(live.hosting ? 'searchingHost' : 'searchingJoin'))),
+          state.liveUi.arcade ? null : button({
+            label: t('arcadeOpen'), icon: 'play', size: 'sm', className: 'arcade-open',
+            onClick: () => { store.merge('liveUi', { arcade: true }); setTimeout(focusArcade, 60); },
+          })),
+        arcadePanel(state),
         h('div', { class: 'live-grid' }, queuePanel(state),
           h('div', { class: 'live-side' }, sessionPanel(state, ctx, currentSession(state.matches, ownerId(state))))),
       ]

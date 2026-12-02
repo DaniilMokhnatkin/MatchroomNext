@@ -45,8 +45,9 @@
   -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
 }
 .topbar-title { display: flex; align-items: baseline; gap: var(--sp-3); min-width: 0; flex: 1; }
-.topbar-title h1 { min-width: 0; font-size: var(--text-xl); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.topbar-sub { color: var(--fg-3); font-size: var(--text-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* The subtitle gives way first; the title shortens only when nothing else is left. */
+.topbar-title h1 { flex: 0 1 auto; min-width: 0; font-size: var(--text-xl); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.topbar-sub { flex: 1 1 0; min-width: 0; color: var(--fg-3); font-size: var(--text-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .topbar-status { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
 .live-chip {

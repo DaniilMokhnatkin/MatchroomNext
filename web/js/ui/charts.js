@@ -11,6 +11,34 @@ import { formatMetric } from '../domain/analysis.js';
 let gradientSeq = 0;
 
 /** Rating progression; `points` are chronological {id, date, score, delta}. */
+/**
+ * A smooth curve through the points that never overshoots them (monotone cubic,
+ * Fritsch–Carlson): a rating line must not invent peaks it never had.
+ */
+export function smoothPath(coords) {
+  const n = coords.length;
+  const at = ([x, y]) => x.toFixed(1) + ',' + y.toFixed(1);
+  if (n < 3) return coords.map((point, i) => (i ? 'L' : 'M') + at(point)).join(' ');
+  const dx = [], slope = [];
+  for (let i = 0; i < n - 1; i++) {
+    dx[i] = coords[i + 1][0] - coords[i][0];
+    slope[i] = (coords[i + 1][1] - coords[i][1]) / (dx[i] || 1);
+  }
+  const tangent = [slope[0]];
+  for (let i = 1; i < n - 1; i++) {
+    if (slope[i - 1] * slope[i] <= 0) { tangent[i] = 0; continue; }
+    const a = 2 * dx[i] + dx[i - 1], b = dx[i] + 2 * dx[i - 1];
+    tangent[i] = (a + b) / (a / slope[i - 1] + b / slope[i]);
+  }
+  tangent[n - 1] = slope[n - 2];
+  let d = 'M' + at(coords[0]);
+  for (let i = 0; i < n - 1; i++) {
+    const [x0, y0] = coords[i], [x1, y1] = coords[i + 1], third = dx[i] / 3;
+    d += ' C' + at([x0 + third, y0 + tangent[i] * third]) + ' ' + at([x1 - third, y1 - tangent[i + 1] * third]) + ' ' + at([x1, y1]);
+  }
+  return d;
+}
+
 export function ratingChart(points, { onSelect, label, sig = '', dots = false, peakLabel = '' } = {}) {
   const W = 1000, H = 300;
   const scores = points.map(p => p.score);
@@ -20,17 +48,21 @@ export function ratingChart(points, { onSelect, label, sig = '', dots = false, p
   const x = i => points.length === 1 ? W / 2 : (i / (points.length - 1)) * W;
   const y = v => H - ((v - lo) / (hi - lo)) * H;
   const coords = points.map((p, i) => [x(i), y(p.score)]);
-  const line = coords.map(([cx, cy], i) => (i ? 'L' : 'M') + cx.toFixed(1) + ',' + cy.toFixed(1)).join(' ');
+  const line = smoothPath(coords);
   const area = line + ` L${coords.at(-1)[0].toFixed(1)},${H} L${coords[0][0].toFixed(1)},${H} Z`;
   const gradient = 'rating-fill-' + (++gradientSeq);
+  const stroke = gradient + '-line';
 
   const marker = h('span', { class: 'chart-marker' });
   const rule = h('span', { class: 'chart-rule' });
   const tip = h('div', { class: 'chart-tip', role: 'status' });
 
   let selected = points.length - 1;
+  let ticks = [];
   const show = index => {
+    ticks[selected]?.classList.remove('is-active');
     selected = Math.max(0, Math.min(points.length - 1, index));
+    ticks[selected]?.classList.add('is-active');
     const point = points[selected];
     const left = (coords[selected][0] / W) * 100;
     const top = (coords[selected][1] / H) * 100;
@@ -68,32 +100,47 @@ export function ratingChart(points, { onSelect, label, sig = '', dots = false, p
     },
   },
   s('svg', { class: 'chart-svg', viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', 'aria-hidden': 'true' },
-    s('defs', null, s('linearGradient', { id: gradient, x1: '0', y1: '0', x2: '0', y2: '1' },
-      s('stop', { offset: '0%', 'stop-color': 'var(--accent)', 'stop-opacity': '.28' }),
-      s('stop', { offset: '100%', 'stop-color': 'var(--accent)', 'stop-opacity': '0' }))),
+    s('defs', null,
+      s('linearGradient', { id: gradient, x1: '0', y1: '0', x2: '0', y2: '1' },
+        s('stop', { offset: '0%', 'stop-color': 'var(--accent)', 'stop-opacity': '.26' }),
+        s('stop', { offset: '55%', 'stop-color': 'var(--accent)', 'stop-opacity': '.07' }),
+        s('stop', { offset: '100%', 'stop-color': 'var(--accent)', 'stop-opacity': '0' })),
+      // The line grows brighter towards today.
+      s('linearGradient', { id: stroke, x1: '0', y1: '0', x2: String(W), y2: '0', gradientUnits: 'userSpaceOnUse' },
+        s('stop', { offset: '0%', 'stop-color': 'var(--accent)', 'stop-opacity': '.45' }),
+        s('stop', { offset: '100%', 'stop-color': 'var(--accent)', 'stop-opacity': '1' }))),
     [0.25, 0.5, 0.75].map(f => s('line', { class: 'chart-grid', x1: 0, x2: W, y1: H * f, y2: H * f })),
     s('path', { class: 'chart-area', d: area, fill: `url(#${gradient})` }),
-    s('path', { class: 'chart-line', d: line })),
+    s('path', { class: 'chart-line', d: line, stroke: `url(#${stroke})` })),
   rule, marker, tip);
 
   show(selected);
 
-  // Wins and losses as dots on the line (readable up to a few dozen games), and the season peak.
+  // Today's point, and the season peak as a quiet mark with its score.
   const place = index => ({ '--x': (coords[index][0] / W) * 100 + '%', '--y': (coords[index][1] / H) * 100 + '%' });
-  const marks = dots && points.length <= 80 ? points.map((point, index) => h('span', {
-    class: 'chart-dot', 'data-tone': point.delta > 0 ? 'win' : point.delta < 0 ? 'loss' : 'neutral', style: place(index), 'aria-hidden': 'true',
-  })) : [];
+  const now = h('span', { class: 'chart-now', style: place(points.length - 1), 'aria-hidden': 'true' });
   const peakIndex = scores.indexOf(Math.max(...scores));
-  const peak = peakLabel && points.length >= 3 ? h('span', {
-    class: ['chart-peak', { 'is-right': coords[peakIndex][0] / W > 0.8, 'is-left': coords[peakIndex][0] / W < 0.15 }], style: place(peakIndex), 'aria-hidden': 'true',
-  }, peakLabel + ' ' + number(points[peakIndex].score)) : null;
-  plot.append(...marks, ...(peak ? [peak] : []));
+  const peak = peakLabel && points.length >= 3 ? [
+    h('span', { class: 'chart-peak-dot', style: place(peakIndex), 'aria-hidden': 'true' }),
+    h('span', {
+      class: ['chart-peak', { 'is-right': coords[peakIndex][0] / W > 0.8, 'is-left': coords[peakIndex][0] / W < 0.15 }], style: place(peakIndex), 'aria-hidden': 'true',
+    }, peakLabel + ' ' + number(points[peakIndex].score)),
+  ] : [];
+  plot.append(now, ...peak);
 
-  return h('div', { class: 'chart', key: 'rating:' + sig, 'data-sig': 'rating:' + sig },
+  // Wins and losses as a ribbon of ticks under the plot: the line stays clean.
+  const ribbon = dots && points.length <= 120 ? h('div', { class: 'chart-ribbon', 'aria-hidden': 'true' },
+    ticks = points.map((point, index) => h('span', {
+      class: ['ribbon-tick', { 'is-active': index === selected }], 'data-tone': point.delta > 0 ? 'win' : point.delta < 0 ? 'loss' : 'neutral',
+      style: { '--x': (coords[index][0] / W) * 100 + '%', '--i': String(index) },
+    }))) : null;
+
+  return h('div', { class: ['chart', { 'has-ribbon': !!ribbon }], key: 'rating:' + sig, 'data-sig': 'rating:' + sig },
     h('div', { class: 'chart-axis chart-axis-y' },
       h('span', { class: 'num' }, number(Math.round(hi - pad))),
       h('span', { class: 'num' }, number(Math.round(lo + pad)))),
     plot,
+    ribbon,
     h('div', { class: 'chart-axis chart-axis-x' },
       h('span', null, points[0]?.date ? dateCompact(points[0].date) : ''),
       h('span', null, points.at(-1)?.date ? dateCompact(points.at(-1).date) : '')));

@@ -264,7 +264,12 @@ namespace MatchroomNext
         string url;
         // A verified update the service handed over; applied when the service has stopped.
         string pendingUpdate, pendingDigest;
-        bool coreReady, navigated, closing, serviceFailed;
+        bool coreReady, navigated, closing, serviceFailed, started;
+        // The close button only hides the window; "Exit" in the tray (or the app) really quits.
+        bool exiting;
+        // Started by Windows at sign-in (--headless): stay in the tray until the user opens the window.
+        bool startHidden;
+        NotifyIcon tray;
         public int ExitCode;
 
         static readonly Color Background = Color.FromArgb(15, 18, 21);
@@ -293,6 +298,56 @@ namespace MatchroomNext
             Controls.Add(web);
             web.BringToFront();
             splash.BringToFront();
+
+            startHidden = Array.IndexOf(args, "--headless") >= 0;
+            CreateTray();
+        }
+
+        // ---- tray ----------------------------------------------------------
+        void CreateTray()
+        {
+            ContextMenuStrip menu = new ContextMenuStrip();
+            ToolStripItem open = menu.Items.Add("Открыть Matchroom Next", null, delegate { Raise(); });
+            open.Font = new Font(open.Font, FontStyle.Bold);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Выйти", null, delegate { ExitApp(); });
+            tray = new NotifyIcon();
+            tray.Icon = Icon ?? SystemIcons.Application;
+            tray.Text = Program.Title;
+            tray.ContextMenuStrip = menu;
+            tray.MouseClick += delegate (object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) Raise(); };
+            tray.Visible = true;
+        }
+
+        void ExitApp()
+        {
+            exiting = true;
+            Close();
+        }
+
+        void HideToTray()
+        {
+            SavePlacement();
+            Hide();
+            // Say once where the window went; later closes are silent.
+            string marker = Path.Combine(Program.DataDir, "tray-hint");
+            if (File.Exists(marker)) return;
+            try { File.WriteAllText(marker, "shown"); } catch (Exception) { }
+            tray.ShowBalloonTip(5000, Program.Title,
+                "Matchroom Next работает в трее и следит за матчами. Выйти — правой кнопкой по значку.", ToolTipIcon.Info);
+        }
+
+        // An autostarted shell creates its window but never shows it; everything else starts as usual.
+        protected override void SetVisibleCore(bool value)
+        {
+            if (startHidden && value && !IsHandleCreated)
+            {
+                startHidden = false;
+                CreateHandle();
+                BeginInvoke(new MethodInvoker(Startup));
+                value = false;
+            }
+            base.SetVisibleCore(value);
         }
 
         [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
@@ -314,6 +369,13 @@ namespace MatchroomNext
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            Startup();
+        }
+
+        void Startup()
+        {
+            if (started) return;
+            started = true;
             Thread listener = new Thread(delegate ()
             {
                 while (activate.WaitOne()) { if (closing) return; BeginInvoke(new MethodInvoker(Raise)); }
@@ -398,7 +460,8 @@ namespace MatchroomNext
                 arguments.Add(Quote(Application.ExecutablePath));
                 arguments.Add("--data-dir");
                 arguments.Add(Quote(Program.DataDir));
-                foreach (string a in args) arguments.Add(Quote(a));
+                // --headless is for this window only: the service always runs the same way.
+                foreach (string a in args) if (a != "--headless") arguments.Add(Quote(a));
             }
 
             ProcessStartInfo info = new ProcessStartInfo(Runtime.ServiceExe, string.Join(" ", arguments.ToArray()));
@@ -464,7 +527,7 @@ namespace MatchroomNext
                 Post(delegate
                 {
                     if (service.ExitCode == 0 && pendingUpdate != null) ApplyUpdate();
-                    else if (service.ExitCode == 0) Close();
+                    else if (service.ExitCode == 0) ExitApp();   // "Quit Next" in the app
                     else Fail("Служба Matchroom остановилась (код " + service.ExitCode + ").\nПодробности: MatchroomNextData\\matchroom.log");
                 });
             }
@@ -578,7 +641,15 @@ namespace MatchroomNext
         // ---- shutdown ------------------------------------------------------
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            SavePlacement();
+            // The close button and Alt+F4 send the window to the tray; Windows shutting down,
+            // the task manager, "Exit", updates and errors still close it for real.
+            if (e.CloseReason == CloseReason.UserClosing && !exiting && !closing)
+            {
+                e.Cancel = true;
+                HideToTray();
+                return;
+            }
+            if (Visible) SavePlacement();
             base.OnFormClosing(e);
         }
 
@@ -586,6 +657,7 @@ namespace MatchroomNext
         {
             closing = true;
             Hide();
+            if (tray != null) { tray.Visible = false; tray.Dispose(); }
             try { activate.Set(); } catch (Exception) { }
             StopService();
             base.OnFormClosed(e);

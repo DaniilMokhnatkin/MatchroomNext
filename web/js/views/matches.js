@@ -13,7 +13,7 @@ import {
   store, ownerId, nameOf, playerName, selectedMatch, isDemo, loadMatchSteam, loadEncounters, encountersKey, retryProfile,
   copyText, toast, toggleWatch, openSettings, watchReplay, loadReplay, loadProfiles, saveNote, CLEAR_FILTERS,
 } from '../app/controller.js';
-import { insightsPanel } from './replay.js';
+import { insightsPanel, insightsPlaceholder, replayPending } from './replay.js';
 import { button, chip, select, searchField, avatar, callout, emptyState, skeleton, externalLink, iconButton, picture } from '../ui/components.js';
 import {
   resultText, resultChip, RESULT_TONE, deltaShort, deltaTitle, deltaTone, roleText, rankText, devBadge, commanderLabel, dossierLink,
@@ -226,7 +226,8 @@ function listPane(state, ctx, filtered, selectedId) {
 function matchInsights(state, match) {
   const entry = match.file ? state.replays[match.file] : null;
   if (match.file && !entry) queueMicrotask(() => loadReplay(match.file));
-  return entry?.data ? insightsPanel(state, entry.data) : null;
+  if (entry?.data) return insightsPanel(state, entry.data);
+  return match.file && replayPending(entry) ? insightsPlaceholder() : null;
 }
 
 function fighter(state, match, player) {

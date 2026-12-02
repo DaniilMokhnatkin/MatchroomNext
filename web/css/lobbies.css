@@ -23,7 +23,7 @@
 /* Shared column template for the header and every row */
 .lobby-columns, .lobby-row {
   display: grid; align-items: center; gap: var(--sp-4);
-  grid-template-columns: 32px minmax(0, 1.6fr) minmax(0, 1.1fr) 132px minmax(0, 1.1fr) 150px;
+  grid-template-columns: 32px minmax(0, 1.6fr) minmax(0, 1.1fr) 160px minmax(0, 1fr) 150px;
 }
 .lobby-columns { padding: 0 var(--sp-4) var(--sp-1); }
 .lobby-columns .caps { color: var(--fg-4); }
@@ -58,7 +58,8 @@
 .lobby-map small { font-size: var(--text-xs); }
 .lobby-slots { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 4px var(--sp-2); }
 .lobby-count { font-size: var(--text-lg); font-weight: 600; }
-.lobby-slots small { grid-column: 1 / -1; font-size: var(--text-xs); white-space: nowrap; }
+.lobby-slots small { grid-column: 1 / -1; min-width: 0; font-size: var(--text-xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lobby-forecast { color: var(--accent); }
 .lobby-activity { display: grid; gap: 2px; min-width: 0; }
 .lobby-activity small { font-size: var(--text-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lobby-action { display: flex; align-items: center; justify-content: flex-end; gap: var(--sp-1); }

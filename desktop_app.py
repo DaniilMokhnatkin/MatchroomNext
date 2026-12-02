@@ -346,6 +346,9 @@ def main():
     parser.add_argument('--parent-pid', type=int)
     parser.add_argument('--installer-path')
     parser.add_argument('--app-version', default=APP_VERSION)
+    # Windows starts the shell with --headless at sign-in; the shell keeps it, but an older
+    # shell passed it on, and the service must not stop over it.
+    parser.add_argument('--headless', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     return run(args.files, data_dir=args.data_dir, no_browser=args.no_browser,
                no_tray=args.no_tray, installer_path=args.installer_path,

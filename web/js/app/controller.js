@@ -6,6 +6,7 @@ import { t, setLanguage, getLanguage } from '../lib/i18n.js';
 import { sortMatches, boardKey, pair, validSteamId, isDeveloper } from '../domain/matches.js';
 import { VIEWS, routeHash } from '../lib/router.js';
 import { stableBody } from '../domain/sync.js';
+import { motionEnabled, setMotion } from '../lib/motion.js';
 
 const POLL_MS = 1500;
 const FULL_SYNC_MS = 30000;
@@ -35,7 +36,7 @@ export const store = createStore({
   replays: {},
   replayChartUi: {},
   dossierUi: { scope: 'auto', limit: 40, noteEdit: null, noteDraft: '' },
-  liveUi: { allRows: false },
+  liveUi: { allRows: false, arcade: false, arcadeGame: 'artillery' },
   mapMeta: {},
   casualUi: { mode: '', days: 0, player: '', map: '', query: '', restarts: false, mateSort: 'games', rivalSort: 'games', mapsAll: false, limit: 40 },
   lobbyUi: { tab: 'recruiting', query: '', noPassword: false, favoritesOnly: false, knownOnly: false, mode: '', sort: 'new', busy: false, expanded: {} },
@@ -219,6 +220,8 @@ function openLiveOnMatch(state) {
 
 function followLive(state) {
   const live = state.app.live_match;
+  // The games close with the search; the next search offers them again (a round left halfway waits on pause).
+  if (state.liveUi.arcade && !(live?.phase === 'queue' && !live.opponent)) store.merge('liveUi', { arcade: false });
   const id = live?.opponent?.steam_id || null;
   if (id && ['select', 'loading', 'playing'].includes(live.phase)) loadProfiles([id, live.self_id].filter(Boolean));
   if (!id || id === liveSeen) {
@@ -596,6 +599,8 @@ export function openSettings() {
       radarEnabled: state.radar.enabled !== false,
       windowsNotifications: !!state.app.notifications?.enabled,
       fortsTools: state.app.live_match?.fortstools?.enabled !== false,
+      motion: motionEnabled(),
+      autostart: !!state.app.autostart_enabled,
       error: '',
       saving: false,
     },
@@ -617,6 +622,10 @@ export async function saveSettings() {
     await api('/api/owner', { steam_id: id });
     await api('/api/radar', { enabled: draft.radarEnabled, notify: !!draft.windowsNotifications });
     if (store.get().app.live_match) await api('/api/live/settings', { fortstools: draft.fortsTools !== false });
+    setMotion(draft.motion !== false);
+    if (store.get().app.autostart_available && draft.autostart !== !!store.get().app.autostart_enabled) {
+      await api('/api/autostart', { enabled: !!draft.autostart });
+    }
     await sync(true);
     closeDialog();
     toast(t('saved'), { tone: 'success' });

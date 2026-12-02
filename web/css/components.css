@@ -311,9 +311,9 @@
 .skeleton-line {
   display: block; height: 12px; width: var(--w, 100%); border-radius: var(--radius-pill);
   background: var(--bg-3);
-  animation: skeleton-pulse 1.4s ease-in-out infinite;
+  animation: skeleton-pulse 2.4s ease-in-out infinite;
 }
-@keyframes skeleton-pulse { 50% { opacity: .55; } }
+@keyframes skeleton-pulse { 50% { opacity: .7; } }
 
 /* ---------- Status dot ---------- */
 .status-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--fg-4); }
@@ -329,24 +329,47 @@
 .chart-plot { position: relative; min-height: 140px; cursor: crosshair; border-radius: var(--radius-sm); }
 .chart-plot-sm { min-height: 110px; cursor: default; }
 .chart-svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
-.chart-grid { stroke: var(--line-1); stroke-width: 1; vector-effect: non-scaling-stroke; }
-.chart-line { fill: none; stroke: var(--accent); stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linejoin: round; stroke-linecap: round; }
-.chart-area { stroke: none; }
-.chart-marker {
-  position: absolute; left: var(--x, 100%); top: var(--y, 0); width: 10px; height: 10px; margin: -5px 0 0 -5px;
-  border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px var(--bg-2), 0 0 0 6px var(--accent-soft);
-  pointer-events: none;
+.chart-grid { stroke: var(--line-2); stroke-width: 1; stroke-dasharray: 2 6; vector-effect: non-scaling-stroke; opacity: .7; }
+.chart-line {
+  fill: none; stroke: var(--accent); stroke-width: 2.5; vector-effect: non-scaling-stroke; stroke-linejoin: round; stroke-linecap: round;
+  filter: drop-shadow(0 4px 10px color-mix(in srgb, var(--accent) 45%, transparent));
 }
+.chart-area { stroke: none; }
+/* The point under the cursor: a light core in a gold ring, shown while hovering. */
+.chart-marker {
+  position: absolute; left: var(--x, 100%); top: var(--y, 0); width: 11px; height: 11px; margin: -5.5px 0 0 -5.5px;
+  border-radius: 50%; background: var(--fg-1); box-shadow: 0 0 0 3px var(--accent), 0 0 18px 2px var(--accent-line);
+  pointer-events: none; opacity: 0; transition: opacity var(--fast) var(--ease);
+}
+.chart-plot.is-hover .chart-marker, .chart-plot:focus-visible .chart-marker { opacity: 1; }
+/* Today: the end of the line glows and breathes. */
+.chart-now {
+  position: absolute; left: var(--x); top: var(--y); width: 9px; height: 9px; margin: -4.5px 0 0 -4.5px; border-radius: 50%;
+  background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent), 0 0 16px var(--accent-line); pointer-events: none;
+}
+.chart-now::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--accent); opacity: 0; }
+.chart-peak-dot { position: absolute; left: var(--x); top: var(--y); width: 7px; height: 7px; margin: -3.5px 0 0 -3.5px; transform: rotate(45deg);
+  border-radius: 1.5px; background: var(--bg-1); box-shadow: inset 0 0 0 2px var(--accent); pointer-events: none; }
+/* Wins and losses under the plot, one tick per game. */
+.chart.has-ribbon { grid-template-rows: 1fr auto auto; }
+.chart-ribbon { position: relative; grid-column: 2; height: 12px; }
+.ribbon-tick {
+  position: absolute; left: var(--x); top: 2px; width: 3px; height: 8px; margin-left: -1.5px; border-radius: 2px;
+  background: var(--fg-4); opacity: .75; transition: height var(--fast) var(--ease), top var(--fast) var(--ease), opacity var(--fast) var(--ease);
+}
+.ribbon-tick[data-tone="win"] { background: var(--win); }
+.ribbon-tick[data-tone="loss"] { background: var(--loss); }
+.ribbon-tick.is-active { top: 0; height: 12px; opacity: 1; box-shadow: 0 0 8px currentColor; }
 .chart-dot { position: absolute; left: var(--x); top: var(--y); width: 7px; height: 7px; margin: -3.5px 0 0 -3.5px; border-radius: 50%;
   background: var(--fg-4); box-shadow: 0 0 0 2px var(--bg-2); pointer-events: none; }
 .chart-dot[data-tone="win"] { background: var(--win); }
 .chart-dot[data-tone="loss"] { background: var(--loss); }
-.chart-peak { position: absolute; left: var(--x); top: var(--y); transform: translate(-50%, calc(-100% - 10px)); padding: 2px 7px;
-  border-radius: var(--radius-pill); background: var(--accent-soft); border: 1px solid var(--accent-line); color: var(--accent);
-  font: 600 var(--text-2xs)/1.4 var(--font-display); white-space: nowrap; pointer-events: none; }
+.chart-peak { position: absolute; left: var(--x); top: var(--y); transform: translate(-50%, calc(-100% - 10px)); padding: 1px 6px;
+  border-radius: var(--radius-pill); background: color-mix(in srgb, var(--bg-1) 70%, transparent); color: var(--accent);
+  font: 600 var(--text-2xs)/1.4 var(--font-display); letter-spacing: .02em; white-space: nowrap; pointer-events: none; }
 .chart-peak.is-right { transform: translate(-100%, calc(-100% - 10px)); }
 .chart-peak.is-left { transform: translate(-6px, calc(-100% - 10px)); }
-.chart-rule { position: absolute; top: 0; bottom: 0; left: var(--x, 100%); width: 1px; background: var(--line-3); opacity: 0; pointer-events: none; }
+.chart-rule { position: absolute; top: 0; bottom: 0; left: var(--x, 100%); width: 1px; background: linear-gradient(transparent, var(--accent-line) 30%, var(--accent-line) 70%, transparent); opacity: 0; pointer-events: none; }
 .chart-tip {
   position: absolute; top: 0; left: var(--x, 100%); transform: translate(10px, -4px);
   display: grid; gap: 1px; padding: 6px 9px; border-radius: var(--radius-sm); background: var(--bg-5); box-shadow: var(--shadow-pop);
