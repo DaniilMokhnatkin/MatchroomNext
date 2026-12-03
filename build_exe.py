@@ -39,7 +39,7 @@ def build_service():
                '--hidden-import', 'app_server', '--hidden-import', 'app_window',
                '--hidden-import', 'windows_notify', '--hidden-import', 'steam_service',
                '--hidden-import', 'live_match', '--hidden-import', 'fortstools', '--hidden-import', 'efficiency',
-               '--hidden-import', 'casual_games', '--hidden-import', 'player_db', '--hidden-import', 'replay_analysis', '--hidden-import', 'demo', '--hidden-import', 'demo_live']
+               '--hidden-import', 'casual_games', '--hidden-import', 'player_db', '--hidden-import', 'replay_analysis', '--hidden-import', 'demo', '--hidden-import', 'demo_live', '--hidden-import', 'replay_shots']
     icon = ROOT / 'assets' / 'matchroom-next.ico'
     if icon.exists():
         command.extend(['--icon', str(icon)])

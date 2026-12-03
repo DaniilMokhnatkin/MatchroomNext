@@ -174,6 +174,36 @@ class RatingStateTests(unittest.TestCase):
         self.assertFalse(history.record_game_upload(OWNER, 1012, 1013, 42, 15, now + 1))
         self.assertFalse(history.record_game_upload(OWNER, 4330, 1000, 10, 2, now + 2))
 
+    def test_current_rating_moves_on_to_the_win_while_the_game_is_still_open(self):
+        # The start snapshot holds the stake; Steam already shows the won row, but the
+        # replay is not finished yet. The card must not stay on the stake.
+        season = Season(self)
+        season.look()
+        season.now += 60
+        season.board.book_stake(19, season.now)
+        season.now += 20
+        stamp = datetime.fromtimestamp(season.now).strftime('%Y%m%d_%H%M%S')
+        filename = f'{SEASON}_Forts_Map_{stamp}.fwr'
+        source = str(season.folder / 'users' / OWNER / 'replays' / filename)
+        season.history.add(replay_fixture(), filename, source, live=True, started_at=season.now)
+        season.look()
+        self.assertEqual(season.history.owner_steam_id, OWNER)
+        card = lambda: season.history._owner_rating(SEASON)['score']
+        self.assertEqual(card(), 4281)
+        season.now += 600
+        season.board.finish(True, season.now)
+        season.now += 5
+        season.look()
+        self.assertEqual(card(), 4313)
+        # Steam answers once more from a stale copy of the stake: still the won row.
+        won = season.board
+        stale = Board(4281, 40, 16, season.now - 600)
+        season.board = stale
+        season.now += 30
+        season.look()
+        season.board = won
+        self.assertEqual(card(), 4313)
+
     def test_finished_replay_imported_after_the_game_is_checked(self):
         # Next was opened between the game and the replay import: no live capture.
         season = Season(self)

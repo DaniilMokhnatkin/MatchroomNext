@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 
 from replay_analysis import baseline, compare, form_verdict, run_fwr, summarize
-from replay_files import SCAN_INTERVAL, file_played_at_ns, ready_for_analysis, unchanged_replay
+from replay_files import SCAN_INTERVAL, file_played_at_ns, folder_replays, ready_for_analysis, unchanged_replay
 
 STAMP = re.compile(r'_(20\d{6}_\d{6})')
 SEASON = re.compile(r'^([1-9][0-9]{0,2})_')
@@ -143,10 +143,13 @@ class PlayerDB:
         todo = []
         for folder in self.folders() or []:
             try:
-                paths = list(Path(folder).glob('*.fwr'))
+                listing = folder_replays(folder)
             except OSError:
                 continue
-            for path in paths:
+            for path, listed in listing:
+                # Analysed replays are confirmed from the listing; new ones get a fresh stat.
+                if self.key(path, listed.st_size) in self.known:
+                    continue
                 try:
                     stat = path.stat()
                 except OSError:

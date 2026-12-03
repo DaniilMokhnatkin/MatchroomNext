@@ -1,6 +1,6 @@
 // Player dossier: who this is, how they usually play, your history with them,
 // and every game Next saw them in. Your own profile shows your career instead.
-import { h } from '../lib/dom.js';
+import { h, lazy } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
 import { t, number, percent, signed, dateCompact, dateShort, ago, getLanguage } from '../lib/i18n.js';
 import { routeHash } from '../lib/router.js';
@@ -21,7 +21,7 @@ import { panel, avatar, chip, stat, emptyState, skeleton, button, iconButton, se
 import { ratingChart } from '../ui/charts.js';
 import { formBadge } from './replay.js';
 
-const EVIDENCE = { queue: ['evidenceQueue', 'loss'], recent: ['evidenceRecent', 'accent'], playing: ['evidencePlaying', 'win'] };
+const EVIDENCE = { queue: ['evidenceQueue', 'loss'], recent: ['evidenceRecent', 'accent'], match: ['evidenceMatch', 'info'], playing: ['evidencePlaying', 'win'] };
 const rateTone = rate => (rate === null || rate === undefined ? 'neutral' : rate >= 0.5 ? 'win' : 'loss');
 
 function bestName(state, dossier) {
@@ -361,7 +361,8 @@ function gamesTable(state, data, scope) {
           h('th', { scope: 'col' }, t('dateCol')), h('th', { scope: 'col' }, t('mapCol')), h('th', { scope: 'col' }, t('resultCol')),
           METRICS.slice(0, 7).map(metric => h('th', { scope: 'col', class: 'num-col', key: metric.id, title: t('metricHint_' + metric.id) }, t('metric_' + metric.id))),
           h('th', { scope: 'col' }, t('formCol')))),
-        h('tbody', null, games.slice(0, limit).map(row => h('tr', { key: row.key, class: 'is-link', onClick: () => { location.hash = routeHash('replay', row.key); } },
+        // A replay's row never changes: it is built once per language.
+        h('tbody', null, games.slice(0, limit).map(row => lazy('tr', { key: row.key, sig: row.key + '|' + getLanguage() }, () => h('tr', { class: 'is-link', onClick: () => { location.hash = routeHash('replay', row.key); } },
           h('td', { class: 'num muted nowrap' }, row.played ? dateCompact(stampDate(row.played)) : '—'),
           h('td', null, h('a', { class: 'cell-link ellipsis', href: routeHash('replay', row.key) }, row.map || '—'),
             h('small', { class: 'muted' }, ' ' + row.mode + (row.ranked ? ' · ' + t('rankedShort') : '')), ' ', relation(row)),
@@ -373,7 +374,7 @@ function gamesTable(state, data, scope) {
               h('span', { class: 'num' }, formatMetric(metric.kind, row.metrics?.[metric.id])),
               deviation ? h('small', { class: ['metric-dev', 'tone-' + deviationTone(deviation)] }, deviationText(deviation)) : null);
           }),
-          h('td', null, formBadge(row.form))))))),
+          h('td', null, formBadge(row.form)))))))),
       games.length > limit ? h('div', { class: 'panel-more' }, button({ label: t('showMore', { count: Math.min(60, games.length - limit) }), variant: 'ghost', size: 'sm',
         onClick: () => store.merge('dossierUi', { limit: limit + 60 }) })) : null,
     ] : h('p', { class: 'panel-empty' }, t('noGamesInScope')),

@@ -190,6 +190,7 @@ def run(files=(), my_id=None, data_dir=None, no_browser=False, no_tray=False,
     live = LiveMatchService(directory, history=history, lobbies=lobbies, notifier=notifier,
                             tools=FortsTools(), running=forts_running)
     from player_db import PlayerDB
+    from replay_shots import ReplayShots
     players = PlayerDB(directory, folders=lambda: history.config['folders'],
                        enabled=lambda: history.config['enabled'], owner=lambda: history.owner_steam_id)
     radar.board_sink = players.record_board
@@ -207,6 +208,7 @@ def run(files=(), my_id=None, data_dir=None, no_browser=False, no_tray=False,
         server = make_server(
             [], my_id, history, app_version=app_version, installer_path=executable,
             radar=radar, lobbies=lobbies, notifier=notifier, live=live, casual=casual, players=players,
+            shots=ReplayShots(directory / 'screenshots'),
             autostart_getter=lambda: autostart_enabled(executable),
             autostart_setter=lambda value: set_autostart(value, executable),
             window_mode=window_mode, update_parent_pid=parent_pid,

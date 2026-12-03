@@ -5,10 +5,28 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
-from replay_files import file_played_at_ns, ready_for_analysis
+from replay_files import file_played_at_ns, folder_replays, ready_for_analysis
 
 
 class ReplayFileTests(unittest.TestCase):
+    def test_folder_listing_is_shared_and_sees_new_replays_at_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'a.fwr').write_bytes(b'x' * 10)
+            (root / 'B.FWR').write_bytes(b'x' * 20)
+            (root / 'notes.txt').write_text('-')
+            (root / 'dir.fwr').mkdir()
+            first = folder_replays(root)
+            self.assertEqual(sorted((path.name, stat.st_size) for path, stat in first), [('B.FWR', 20), ('a.fwr', 10)])
+            # Another watcher asking right away gets the same listing, not a new pass.
+            self.assertIs(folder_replays(root), first)
+            # A replay added a moment later is seen at once: the folder itself changed.
+            (root / 'c.fwr').write_bytes(b'x' * 30)
+            os.utime(root, ns=(0, root.stat().st_mtime_ns + 1_000_000))
+            self.assertIn('c.fwr', [path.name for path, _ in folder_replays(root)])
+            with self.assertRaises(OSError):
+                folder_replays(root / 'missing')
+
     def test_closed_replay_is_ready_after_two_seconds(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'match.fwr'

@@ -18,7 +18,8 @@ from pathlib import Path
 
 from forts_replay import HEADER_END, ReplayError, _last_state_block, header_length, parse_replay
 from match_history import is_ranked_replay
-from replay_files import SCAN_INTERVAL, file_played_at_ns, filename_epoch, ready_for_analysis, unchanged_replay
+from replay_files import (SCAN_INTERVAL, file_played_at_ns, filename_epoch, folder_replays, ready_for_analysis,
+                          unchanged_replay)
 
 STAMP = re.compile(r'_(20\d{6}_\d{6})')
 BATCH = 40
@@ -125,11 +126,15 @@ class CasualGames:
         todo = []
         for folder in self.folders() or []:
             try:
-                paths = list(Path(folder).glob('*.fwr'))
+                listing = folder_replays(folder)
             except OSError:
                 continue
-            for path in paths:
+            for path, listed in listing:
                 if is_ranked_replay(path.name):
+                    continue
+                # A known game needs nothing more than the listing; a new one is stat'ed,
+                # since the listing may lag behind a replay that is still being written.
+                if self.key(path, listed.st_size) in self.known:
                     continue
                 try:
                     stat = path.stat()

@@ -5,7 +5,7 @@ the latest GitHub release by the updater), the release tag and EXE name in
 build_exe.py, and the file version stamped into the shell EXE.
 """
 
-VERSION = '0.16.1'
+VERSION = '0.17.0'
 
 APP_VERSION = 'next-' + VERSION          # what the running service reports
 RELEASE_TAG = 'v' + VERSION              # GitHub release tag and EXE name

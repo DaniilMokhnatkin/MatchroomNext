@@ -1,5 +1,5 @@
 // Lobbies: public Forts rooms in a dense, scannable list.
-import { h } from '../lib/dom.js';
+import { h, lazy } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
 import { t, signed, duration, dateTime, time, ago, getLanguage } from '../lib/i18n.js';
 import {
@@ -133,18 +133,20 @@ function lobbyRow(state, row, { own = false } = {}) {
   const favorite = (lobbies.favorites || []).includes(row.id);
   const expanded = !!ui.expanded[row.id];
   const fresh = !!lobbies.fresh;
-  const isNew = row.activity?.IsNew && fresh;
-  const watchable = isWatchable(row);
   const busy = ui.busy || lobbies.busy;
-  const samples = samplesOf(row).map(p => p.players);
-  const canExpand = fresh && samples.length > 1;
-  const fill = row.max_players ? (row.players || 0) / row.max_players : 0;
   const hostId = String(row.owner_id || '');
   const hostFavorite = !!hostId && (lobbies.favorite_hosts || []).includes(hostId);
-  const forecast = fresh ? fillForecast(row) : null;
   const known = hostId ? people(state).get(hostId) : null;
   const sig = JSON.stringify([row, favorite, hostFavorite, expanded, fresh, lobbies.manual, busy, own, getLanguage(),
     state.profiles[hostId]?.avatar || '', known, radarOf(state, hostId)?.tier || '']);
+  // The row, its chips, forecast and activity line are made only when the sig changed.
+  return lazy('article', { key: row.id, sig }, () => {
+  const isNew = row.activity?.IsNew && fresh;
+  const watchable = isWatchable(row);
+  const samples = samplesOf(row).map(p => p.players);
+  const canExpand = fresh && samples.length > 1;
+  const fill = row.max_players ? (row.players || 0) / row.max_players : 0;
+  const forecast = fresh ? fillForecast(row) : null;
 
   const chips = [];
   if (own) chips.push(chip(t('ownLobby'), { tone: 'accent' }));
@@ -156,7 +158,7 @@ function lobbyRow(state, row, { own = false } = {}) {
   if (!own) chips.push(...hostChips(state, hostId));
   const mode = modeOfRoom(row);
 
-  return h('article', { class: ['lobby', { 'is-new': isNew, 'is-own': own, 'is-open': expanded, 'is-favorite': hostFavorite }], key: row.id, 'data-sig': sig },
+  return h('article', { class: ['lobby', { 'is-new': isNew, 'is-own': own, 'is-open': expanded, 'is-favorite': hostFavorite }] },
     h('div', { class: 'lobby-row' },
       own ? h('span', { class: 'lobby-star-placeholder' }) : starButton(state, row),
       h('div', { class: 'lobby-name' },
@@ -188,6 +190,7 @@ function lobbyRow(state, row, { own = false } = {}) {
           onClick: () => store.merge('lobbyUi', ui2 => ({ expanded: { ...ui2.expanded, [row.id]: !expanded } })),
         }) : h('span', { class: 'lobby-expand-placeholder' }))),
     expanded && canExpand ? historyBlock(row) : null);
+  });
 }
 
 /** An open ranked room: its host is searching for a ranked match right now. */
@@ -197,8 +200,9 @@ function rankedRow(state, row) {
   const strong = radarOf(state, id);
   const known = id ? people(state).get(id) : null;
   const busy = state.lobbyUi.busy || state.lobbies.busy;
-  const sig = JSON.stringify([row, name, state.profiles[id]?.avatar || '', strong?.tier || '', strong?.rank || '', known?.ranked || null, busy, getLanguage()]);
-  return h('article', { class: ['lobby', 'lobby-ranked'], key: row.id, 'data-sig': sig },
+  const sig = JSON.stringify([row, name, state.profiles[id]?.avatar || '', strong?.tier || '', strong?.rank || '',
+    strong?.last_active_at || '', known?.ranked || null, busy, getLanguage()]);
+  return lazy('article', { key: row.id, sig }, () => h('article', { class: ['lobby', 'lobby-ranked'] },
     h('div', { class: 'lobby-row' },
       id ? dossierLink(id, avatar({ name, src: state.profiles[id]?.avatar, size: 'sm', dev: isDeveloper(id) }), { nested: true }) : h('span'),
       h('div', { class: 'lobby-name' },
@@ -224,7 +228,7 @@ function rankedRow(state, row) {
           disabled: !row.can_join || busy, title: t(!row.can_join || busy ? 'joinUnavailable' : 'joinHint'),
           onClick: () => joinLobby(row.id),
         }),
-        h('span', { class: 'lobby-expand-placeholder' }))));
+        h('span', { class: 'lobby-expand-placeholder' })))));
 }
 
 function statusStrip(state) {

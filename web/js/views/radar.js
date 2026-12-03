@@ -1,8 +1,8 @@
 // Ranked radar: who among strong players shows confirmed activity, and what it means for you.
-import { h, s } from '../lib/dom.js';
+import { h, lazy, s } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
 import { routeHash } from '../lib/router.js';
-import { t, number, signed, percent, time, ago, dayLabel } from '../lib/i18n.js';
+import { t, number, signed, percent, time, ago, dayLabel, getLanguage } from '../lib/i18n.js';
 import { store, ownerId, refreshRadar, setRadarEnabled, setRadarNotify, loadProfiles } from '../app/controller.js';
 import { panel, chip, segmented, searchField, button, emptyState, hint, avatar } from '../ui/components.js';
 import { opponentStats, isDeveloper } from '../domain/matches.js';
@@ -10,8 +10,8 @@ import { matchFeed, hourWindows, pointsToPlace } from '../domain/radar.js';
 import { toolbar, devBadge, dossierLink } from './common.js';
 
 const TIERS = ['', 'fpl', 'top20', 'top80', 'current'];
-const EVIDENCE_ORDER = { queue: 0, recent: 1, playing: 2, unknown: 3 };
-const EVIDENCE_TONE = { queue: 'loss', recent: 'accent', playing: 'win', unknown: 'neutral' };
+const EVIDENCE_ORDER = { queue: 0, recent: 1, match: 2, playing: 3, unknown: 4 };
+const EVIDENCE_TONE = { queue: 'loss', recent: 'accent', match: 'info', playing: 'win', unknown: 'neutral' };
 const TIER_TONE = { fpl: 'loss', top20: 'accent', top80: 'neutral', current: 'info', watched: 'neutral' };
 
 const clock = value => value ? time(new Date(value * 1000)) : '—';
@@ -41,7 +41,7 @@ export function radarTopPlayers(radar) {
 }
 
 function evidenceText(evidence) {
-  return t({ queue: 'evidenceQueue', recent: 'evidenceRecent', playing: 'evidencePlaying' }[evidence] || 'evidenceUnknown');
+  return t({ queue: 'evidenceQueue', recent: 'evidenceRecent', match: 'evidenceMatch', playing: 'evidencePlaying' }[evidence] || 'evidenceUnknown');
 }
 
 /** Headline used by the radar page and the overview "live" panel. */
@@ -59,12 +59,12 @@ export function radarHeadline(state) {
     hintText = t('radarDataMissing');
   }
   else {
-    title = t({ queue: 'radarQueue', recent: 'radarRecent', playing: 'radarPlaying', unknown: 'radarQuiet' }[level]);
-    hintText = t({ queue: 'radarQueueHint', recent: 'radarRecentHint', playing: 'radarPlayingHint', unknown: 'radarQuietHint' }[level]);
+    title = t({ queue: 'radarQueue', recent: 'radarRecent', match: 'radarMatch', playing: 'radarPlaying', unknown: 'radarQuiet' }[level]);
+    hintText = t({ queue: 'radarQueueHint', recent: 'radarRecentHint', match: 'radarMatchHint', playing: 'radarPlayingHint', unknown: 'radarQuietHint' }[level]);
   }
   return {
     title, hint: hintText, level, paused,
-    tone: paused ? 'neutral' : { queue: 'loss', recent: 'accent', playing: 'win', unknown: 'neutral' }[level],
+    tone: paused ? 'neutral' : EVIDENCE_TONE[level] || 'neutral',
     names: !paused && active.length ? active.slice(0, 4).map(p => p.name || p.steam_id).join(', ') : '',
     active,
   };
@@ -121,11 +121,22 @@ function playerLink(state, player) {
 
 /* ---------- Active now ---------- */
 
+/** "won +7" / "lost −19": the result is the game's own, the change only when it is known. */
+export function resultText(change) {
+  const won = change.result === 'win';
+  const delta = change.delta === null || change.delta === undefined ? '' : signed(change.delta);
+  return t(won ? 'recentWon' : 'recentLost', { delta }).trim();
+}
+
 function signalLine(player) {
   const change = player.recent_change;
-  if (player.evidence === 'recent' && change) {
-    return [chip(t(change.delta >= 0 ? 'recentWon' : 'recentLost', { delta: signed(change.delta) }), { tone: change.delta >= 0 ? 'win' : 'loss', dot: true }),
+  if (player.evidence === 'recent' && change && (change.result === 'win' || change.result === 'loss')) {
+    return [chip(resultText(change), { tone: change.result === 'win' ? 'win' : 'loss', dot: true }),
       h('small', { class: 'muted' }, since(change.detected_at))];
+  }
+  if (player.evidence === 'match' && player.current_game) {
+    return [chip(evidenceText('match'), { tone: EVIDENCE_TONE.match, dot: true, className: 'is-live' }),
+      h('small', { class: 'muted' }, t('matchSince', { time: since(player.current_game.started_at) }))];
   }
   return [chip(evidenceText(player.evidence), { tone: EVIDENCE_TONE[player.evidence], dot: true, className: player.evidence === 'recent' ? '' : 'is-live' })];
 }
@@ -188,7 +199,12 @@ function rosterTable(state, players, paused, records) {
         h('th', { scope: 'col', class: 'num-col', title: t('vsYouHint') }, t('vsYou')))),
       h('tbody', null, visible.map(player => {
         const evidence = paused ? 'unknown' : player.evidence || 'unknown';
-        return h('tr', { key: player.steam_id, 'data-evidence': evidence },
+        const record = records.get(player.steam_id);
+        const seen = player.last_active_at ? lastSeen(player.last_active_at) : '';
+        // Rebuilt only when something in the row changed, its "N min ago" text included.
+        const sig = [player.steam_id, player.name, player.tier, player.rank, player.score, evidence, seen,
+          state.profiles[player.steam_id]?.avatar || '', player.steam_id === own, record ? record.wins + ':' + record.losses : '', getLanguage()].join('|');
+        return lazy('tr', { key: player.steam_id, sig }, () => h('tr', { 'data-evidence': evidence },
           h('td', null, h('span', { class: 'cell-player' },
             dossierLink(player.steam_id, avatar({ name: player.name || player.steam_id, src: state.profiles[player.steam_id]?.avatar, size: 'sm', dev: isDeveloper(player.steam_id) }), { nested: true }),
             playerLink(state, player), player.steam_id === own ? chip(t('roleYou'), { tone: 'accent' }) : null)),
@@ -198,7 +214,7 @@ function rosterTable(state, players, paused, records) {
             player.score !== null && player.score !== undefined ? h('small', { class: 'muted' }, number(player.score)) : null)),
           h('td', null, evidence === 'unknown' ? h('span', { class: 'dim' }, '—') : chip(evidenceText(evidence), { tone: EVIDENCE_TONE[evidence], dot: true, className: evidence === 'recent' ? '' : 'is-live' })),
           h('td', { class: 'muted radar-last' }, player.last_active_at ? lastSeen(player.last_active_at) : h('span', { class: 'dim' }, '—')),
-          h('td', { class: 'num-col' }, player.steam_id === own ? h('span', { class: 'dim' }, '—') : recordText(records.get(player.steam_id))));
+          h('td', { class: 'num-col' }, player.steam_id === own ? h('span', { class: 'dim' }, '—') : recordText(records.get(player.steam_id)))));
       }))),
     players.length > ui.limit ? button({
       label: t('showMore', { count: Math.min(60, players.length - ui.limit) }), variant: 'ghost', size: 'sm', className: 'list-more',
@@ -223,18 +239,25 @@ function feedItem(byId, item) {
         h('span', { class: 'feed-line' }, nameLink(byId, winner.steam_id), h('span', { class: 'muted' }, ' ' + t('feedBeat') + ' '), nameLink(byId, loser.steam_id)),
         h('small', { class: 'muted' }, t('feedProbably'))),
       h('span', { class: 'feed-deltas num' },
-        h('span', { class: 'tone-win' }, signed(winner.delta)), h('span', { class: 'tone-loss' }, signed(loser.delta))));
+        h('span', { class: 'tone-win' }, deltaText(winner.delta)), h('span', { class: 'tone-loss' }, deltaText(loser.delta))));
   }
   const event = item.event;
-  const won = event.delta > 0;
-  const moved = event.before_rank && event.rank && event.before_rank !== event.rank;
-  return h('li', { class: 'feed-row', key: 's:' + event.steam_id + ':' + event.detected_at },
+  // The result is the game's own. A game still on shows no change: its stake is not final.
+  // Games read before the stake was understood (no result) say only that they were played.
+  const kind = { win: 'win', loss: 'loss', pending: 'pending' }[event.result] || 'played';
+  const text = { win: 'feedWon', loss: 'feedLost', pending: 'feedPlaying', played: 'feedDraw' }[kind];
+  const tone = { win: 'tone-win', loss: 'tone-loss', pending: 'tone-info', played: 'tone-neutral' }[kind];
+  const settled = kind === 'win' || kind === 'loss';
+  const moved = settled && event.before_rank && event.rank && event.before_rank !== event.rank;
+  return h('li', { class: ['feed-row', { 'is-live': kind === 'pending' }], key: 's:' + event.id },
     h('time', { class: 'num muted' }, clock(item.at)),
     h('span', { class: 'feed-text' },
-      h('span', { class: 'feed-line' }, nameLink(byId, event.steam_id), h('span', { class: 'muted' }, ' ' + t(won ? 'feedWon' : event.delta < 0 ? 'feedLost' : 'feedDraw'))),
+      h('span', { class: 'feed-line' }, nameLink(byId, event.steam_id), h('span', { class: 'muted' }, ' ' + t(text))),
       moved ? h('small', { class: 'muted num' }, '№' + number(event.before_rank) + ' → №' + number(event.rank)) : null),
-    h('span', { class: ['num', 'feed-delta', won ? 'tone-win' : event.delta < 0 ? 'tone-loss' : 'tone-neutral'] }, signed(event.delta)));
+    h('span', { class: ['num', 'feed-delta', tone] }, settled ? deltaText(event.delta) : ''));
 }
+
+const deltaText = delta => delta === null || delta === undefined ? '' : signed(delta);
 
 function feedPanel(state) {
   const radar = state.radar;

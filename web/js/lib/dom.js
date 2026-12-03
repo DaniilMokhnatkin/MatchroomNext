@@ -12,6 +12,17 @@ const TYPES = Symbol('types');
 const KEY = Symbol('key');
 const VALUE = Symbol('value');
 const CHECKED = Symbol('checked');
+const BUILD = Symbol('build');
+const DRAFT = Symbol('draft');
+
+/**
+ * Mark an input as holding text the store has not seen yet (a search waiting out its
+ * debounce): renders leave its value alone meanwhile, so no typed letter is lost.
+ */
+export function holdDraft(el, held) {
+  if (held) el[DRAFT] = true;
+  else delete el[DRAFT];
+}
 
 function dispatch(event) {
   const handler = this[HANDLERS]?.[event.type];
@@ -88,29 +99,59 @@ export function s(tag, props, ...children) {
 
 export function text(value) { return document.createTextNode(String(value ?? '')); }
 
+/**
+ * A block built only when it changed. `sig` must cover everything the block shows: while
+ * the live block carries the same sig, a render neither builds nor compares it. Building
+ * the whole tree anew on every render was most of the cost of a render with long lists.
+ * `build()` returns the block itself, an element of the same tag.
+ */
+export function lazy(tag, { key, sig }, build) {
+  const stub = document.createElement(tag);
+  if (key !== null && key !== undefined) stub[KEY] = String(key);
+  stub.setAttribute('data-sig', String(sig));
+  stub.setAttribute('data-lazy', '');
+  stub[BUILD] = build;
+  return stub;
+}
+
+function realize(stub) {
+  const el = stub[BUILD]();
+  el.setAttribute('data-sig', stub.getAttribute('data-sig'));
+  if (stub[KEY] !== undefined) el[KEY] = stub[KEY];
+  return el;
+}
+
 function syncAttributes(old, next) {
   const skipOpen = old.localName === 'dialog' || (old.localName === 'details' && old.hasAttribute('data-keep-open'));
   const lazyImage = old.localName === 'img' && next.hasAttribute('data-src');
-  for (const attr of Array.from(old.attributes)) {
-    if (attr.name === 'open' && skipOpen) continue;
-    if (attr.name === 'src' && lazyImage) continue;
-    if (!next.hasAttribute(attr.name)) {
-      if (attr.name === 'style') old.style.cssText = '';
-      else old.removeAttribute(attr.name);
+  // Attribute names, not Attr objects: those are made on demand for every element read.
+  for (const name of old.getAttributeNames()) {
+    if (name === 'open' && skipOpen) continue;
+    if (name === 'src' && lazyImage) continue;
+    if (!next.hasAttribute(name)) {
+      if (name === 'style') old.style.cssText = '';
+      else old.removeAttribute(name);
     }
   }
-  for (const attr of Array.from(next.attributes)) {
-    if (attr.name === 'open' && skipOpen) continue;
-    if (attr.name === 'style') {
+  for (const name of next.getAttributeNames()) {
+    if (name === 'open' && skipOpen) continue;
+    if (name === 'style') {
       if (old.style.cssText !== next.style.cssText) old.style.cssText = next.style.cssText;
-    } else if (old.getAttribute(attr.name) !== attr.value) {
-      old.setAttribute(attr.name, attr.value);
+    } else {
+      const value = next.getAttribute(name);
+      if (old.getAttribute(name) !== value) old.setAttribute(name, value);
     }
   }
 }
 
 function patchNode(old, next) {
   if (old === next) return old;
+  if (next[BUILD]) {
+    // A lazy block whose live copy carries the same sig stays as it is, unbuilt.
+    if (old.nodeType === Node.ELEMENT_NODE && old.nodeName === next.nodeName && old[KEY] === next[KEY]
+        && old.getAttribute('data-sig') === next.getAttribute('data-sig')) return old;
+    next = realize(next);
+  }
   if (old.nodeType !== next.nodeType || old.nodeName !== next.nodeName || old[KEY] !== next[KEY]) return next;
   if (old.nodeType !== Node.ELEMENT_NODE) {
     if (old.nodeValue !== next.nodeValue) old.nodeValue = next.nodeValue;
@@ -124,7 +165,7 @@ function patchNode(old, next) {
   patchChildren(old, Array.from(next.childNodes));
   if (VALUE in next) {
     old[VALUE] = next[VALUE];
-    if (old.value !== next[VALUE]) old.value = next[VALUE];
+    if (!old[DRAFT] && old.value !== next[VALUE]) old.value = next[VALUE];
   }
   if (CHECKED in next) {
     old[CHECKED] = next[CHECKED];
@@ -150,7 +191,7 @@ function patchChildren(parent, nextNodes) {
     } else {
       match = loose[cursor++];
     }
-    return match ? patchNode(match, next) : next;
+    return match ? patchNode(match, next) : next[BUILD] ? realize(next) : next;
   });
   result.forEach((node, index) => {
     const current = parent.childNodes[index];
@@ -164,6 +205,10 @@ export function patch(root, children) {
   const list = [];
   append({ append: node => list.push(node) }, [children]);
   patchChildren(root, list);
+  // Lazy blocks that arrived inside new parts of the page are built now, nested ones too.
+  for (let stubs = root.querySelectorAll('[data-lazy]'); stubs.length; stubs = root.querySelectorAll('[data-lazy]')) {
+    for (const stub of stubs) stub.replaceWith(realize(stub));
+  }
   for (const image of root.querySelectorAll('img[data-src]')) {
     if (image.getAttribute('src') !== image.dataset.src) image.src = image.dataset.src;
   }

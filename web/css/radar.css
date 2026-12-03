@@ -34,6 +34,7 @@
 .active-card::before { content: ""; position: absolute; left: -1px; top: 12px; bottom: 12px; width: 3px; border-radius: 0 2px 2px 0; background: var(--fg-4); }
 .active-card[data-evidence="queue"]::before { background: var(--loss); box-shadow: 0 0 10px var(--loss-line); }
 .active-card[data-evidence="recent"]::before { background: var(--accent); }
+.active-card[data-evidence="match"]::before { background: var(--info); }
 .active-card[data-evidence="playing"]::before { background: var(--win); }
 .active-card:hover { border-color: var(--line-3); background: var(--hover); }
 .active-card:active { transform: translateY(1px); }
@@ -114,6 +115,7 @@
 .top-live { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--win); box-shadow: 0 0 8px var(--win-line); }
 .top-live[data-evidence="queue"] { background: var(--loss); box-shadow: 0 0 8px var(--loss-line); }
 .top-live[data-evidence="recent"] { background: var(--accent); box-shadow: 0 0 8px var(--accent-line); }
+.top-live[data-evidence="match"] { background: var(--info); box-shadow: 0 0 8px var(--info-line); }
 
 .radar-player { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; }
 .radar-switch { display: inline-flex; align-items: center; gap: var(--sp-3); margin-right: var(--sp-2); color: var(--fg-2); font-size: var(--text-sm); cursor: pointer; }

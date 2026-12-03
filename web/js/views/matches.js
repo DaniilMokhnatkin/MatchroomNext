@@ -1,8 +1,8 @@
 // Matches: archive list on the left, the selected match on the right.
-import { h } from '../lib/dom.js';
+import { h, lazy } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
 import { t, number, signed, percent, dateLong, dateShort, time, dayLabel, getLanguage } from '../lib/i18n.js';
-import { mapImageUrl } from '../lib/api.js';
+import { mapImageUrl, replayShotUrl } from '../lib/api.js';
 import { routeHash } from '../lib/router.js';
 import {
   pair, outcome, ratingChange, dateOf, filterMatches, seasonsOf, historicalRating, boardKey, modeLabel, summarize, isDeveloper,
@@ -11,7 +11,7 @@ import {
 import { groupSessions, losingRuns, filterOptions, meetingStats } from '../domain/archive.js';
 import {
   store, ownerId, nameOf, playerName, selectedMatch, isDemo, loadMatchSteam, loadEncounters, encountersKey, retryProfile,
-  copyText, toast, toggleWatch, openSettings, watchReplay, loadReplay, loadProfiles, saveNote, CLEAR_FILTERS,
+  copyText, toast, toggleWatch, openSettings, watchReplay, loadReplay, loadProfiles, saveNote, loadShots, CLEAR_FILTERS,
 } from '../app/controller.js';
 import { insightsPanel, insightsPlaceholder, replayPending } from './replay.js';
 import { button, chip, select, searchField, avatar, callout, emptyState, skeleton, externalLink, iconButton, picture } from '../ui/components.js';
@@ -59,11 +59,12 @@ function listRow(state, ctx, match, selected, tilt) {
   const mine = match.commanders?.[left?.side], his = match.commanders?.[right?.side];
   const picks = mine || his ? commanderLabel(state, mine) + ' vs ' + commanderLabel(state, his) : '';
   const src = rivalId ? state.profiles[rivalId]?.avatar : null;
-  return h('a', {
-    key: match.match_id, class: ['match-row', { 'is-selected': selected, 'is-tilt': tilt }], href: routeHash('matches', match.match_id),
+  // Built only when something it shows changed: the list keeps up to hundreds of rows.
+  const sig = [match.match_id, selected, tilt, opponent, result, change.kind, change.value, rank, src, match.note, picks, getLanguage()].join('|');
+  return lazy('a', { key: match.match_id, sig }, () => h('a', {
+    class: ['match-row', { 'is-selected': selected, 'is-tilt': tilt }], href: routeHash('matches', match.match_id),
     'data-result': result, 'aria-current': selected ? 'true' : null, 'data-match-id': match.match_id,
     title: tilt ? t('losingRunHint') : null,
-    'data-sig': [match.match_id, selected, tilt, opponent, result, change.kind, change.value, rank, src, match.note, picks, getLanguage()].join('|'),
     onClick(event) { event.preventDefault(); ctx.router.go('matches', match.match_id, { replace: true }); },
   },
   h('span', { class: 'match-row-mark', 'aria-hidden': 'true' }),
@@ -80,7 +81,7 @@ function listRow(state, ctx, match, selected, tilt) {
     h('span', { class: ['num', 'match-row-delta', 'tone-' + deltaTone(change)], title: deltaTitle(change) }, deltaShort(change)),
     h('span', { class: 'match-row-time' },
       match.note ? h('span', { class: 'match-row-note', title: match.note }, icon('note', 'icon-sm')) : null,
-      h('time', { class: 'num' }, time(date)))));
+      h('time', { class: 'num' }, time(date))))));
 }
 
 /** "Today, 19:05–22:40 · 5–2 · +46" above each run of games without a long break. */
@@ -287,10 +288,87 @@ function commanderName(state, slug) {
 }
 
 function heroArt(state, match) {
-  const src = isDemo(state)
-    ? '/assets/' + (match.map?.includes('Foundry') ? 'map-foundry.svg' : 'map-stalactites.svg')
-    : mapImageUrl(match.map);
-  return picture({ src, className: 'match-hero-art' });
+  // The last frame Forts recorded is the match itself; the map preview stands in until then.
+  const last = shotList(state, match).at(-1);
+  const src = last ? replayShotUrl(match.match_id, last.index, true)
+    : isDemo(state) ? '/assets/' + (match.map?.includes('Foundry') ? 'map-foundry.svg' : 'map-stalactites.svg')
+      : mapImageUrl(match.map);
+  return picture({ src, className: ['match-hero-art', { 'is-shot': !!last }] });
+}
+
+/* ---------- Screenshots Forts recorded into the replay ---------- */
+
+const clockOf = seconds => Math.floor(seconds / 60) + ':' + String(Math.floor(seconds % 60)).padStart(2, '0');
+
+/** The frames of a match's replay; asks the service once, ranked replays only carry them. */
+function shotList(state, match) {
+  if (!match?.file) return [];
+  const entry = state.shots[match.match_id];
+  if (!entry) queueMicrotask(() => loadShots(match.match_id));
+  return entry?.list || [];
+}
+
+const openShot = (match, index) => {
+  store.merge('matchesUi', { shot: { match: match.match_id, index } });
+  requestAnimationFrame(() => document.querySelector('.shot-viewer')?.focus());
+};
+
+/** A strip of the frames at the foot of the match: nothing above it moves when they arrive. */
+function shotsPanel(state, match) {
+  const list = shotList(state, match);
+  if (!list.length) return null;
+  return h('section', { class: 'shots-panel' },
+    h('header', { class: 'shots-head' },
+      h('h3', null, t('shotsTitle')),
+      h('span', { class: 'muted' }, t('shotsCaption'))),
+    h('div', { class: 'shots-strip' }, list.map(shot => h('button', {
+      type: 'button', class: 'shot-thumb', key: shot.index, onClick: () => openShot(match, shot.index),
+      'aria-label': t('shotAt', { time: clockOf(shot.seconds) }),
+    },
+    h('img', { src: replayShotUrl(match.match_id, shot.index, true), alt: '', loading: 'lazy', decoding: 'async', width: shot.width / 2, height: shot.height / 2 }),
+    h('span', { class: 'shot-time num' }, clockOf(shot.seconds))))));
+}
+
+/** One frame at full size over the page; arrows step through them, Esc or a click outside closes. */
+function shotViewer(state, match) {
+  const open = state.matchesUi.shot;
+  const list = shotList(state, match);
+  if (!open || open.match !== match.match_id || !list.length) return null;
+  const position = Math.max(0, list.findIndex(shot => shot.index === open.index));
+  const shot = list[position];
+  const go = step => store.merge('matchesUi', { shot: { match: match.match_id, index: list[(position + step + list.length) % list.length].index } });
+  const close = () => {
+    store.merge('matchesUi', { shot: null });
+    requestAnimationFrame(() => document.querySelector('.shot-thumb, .hero-shots')?.focus());
+  };
+  return h('div', {
+    class: 'shot-viewer', role: 'dialog', 'aria-modal': 'true', 'aria-label': t('shotsTitle'), tabindex: '-1',
+    onClick: event => { if (event.target === event.currentTarget) close(); },
+    onKeydown: event => {
+      const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+      if (step || event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (step) go(step); else close();
+      }
+    },
+  },
+  h('figure', { class: 'shot-figure' },
+    h('img', { src: replayShotUrl(match.match_id, shot.index), alt: t('shotAt', { time: clockOf(shot.seconds) }), width: shot.width, height: shot.height }),
+    h('figcaption', { class: 'shot-caption' },
+      h('strong', { class: 'num' }, clockOf(shot.seconds)),
+      h('span', { class: 'muted num' }, t('shotOf', { n: position + 1, total: list.length })),
+      h('span', { class: 'muted shot-keys' }, t('shotKeys')))),
+  list.length > 1 ? [
+    iconButton({ icon: 'chevronLeft', label: t('shotPrev'), className: 'shot-nav shot-prev', onClick: () => go(-1) }),
+    iconButton({ icon: 'chevronRight', label: t('shotNext'), className: 'shot-nav shot-next', onClick: () => go(1) }),
+  ] : null,
+  iconButton({ icon: 'close', label: t('close'), className: 'shot-close', onClick: close }),
+  h('div', { class: 'shot-thumbs' }, list.map((item, i) => h('button', {
+    type: 'button', key: item.index, class: ['shot-thumb-sm', { 'is-active': i === position }],
+    'aria-label': t('shotAt', { time: clockOf(item.seconds) }), 'aria-current': i === position ? 'true' : null,
+    onClick: () => store.merge('matchesUi', { shot: { match: match.match_id, index: item.index } }),
+  }, h('img', { src: replayShotUrl(match.match_id, item.index, true), alt: '', decoding: 'async' })))));
 }
 
 function summaryTab(state, match, left, change) {
@@ -465,6 +543,10 @@ function detailPane(state, ctx, match) {
         h('div', { class: 'match-hero-actions' },
           button({ label: t('watchInForts'), icon: 'play', size: 'sm', kbd: 'W', onClick: () => watchReplay({ matchId: match.match_id }) }),
           button({ label: t('openAnalysis'), icon: 'activity', size: 'sm', kbd: 'Enter', disabled: !match.file, onClick: () => ctx.router.go('replay', match.file) }),
+          shotList(state, match).length ? button({
+            label: t('shotsButton', { count: shotList(state, match).length }), icon: 'eye', size: 'sm', className: 'hero-shots',
+            onClick: () => openShot(match, shotList(state, match)[0].index),
+          }) : null,
           button({ label: t('refreshRatings'), icon: 'refresh', size: 'sm', busy, onClick: () => loadMatchSteam(true) }))),
       notices.length ? h('div', { class: 'notices' }, notices) : null,
       noteBlock(state, match),
@@ -488,7 +570,9 @@ function detailPane(state, ctx, match) {
         h('div', { class: 'tab-panel', id: 'tab-panel', role: 'tabpanel', 'aria-labelledby': 'tab-' + tab },
           tab === 'meetings' ? encountersTab(state, ctx, match, right)
             : tab === 'participants' ? participantsTab(state, players)
-              : summaryTab(state, match, left, change)))));
+              : summaryTab(state, match, left, change))),
+      shotsPanel(state, match),
+      shotViewer(state, match)));
 }
 
 export function matchesView(state, ctx) {

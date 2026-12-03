@@ -39,6 +39,12 @@ export async function api(path, body, { timeout = 45000, raw = false, keepalive 
   return value;
 }
 
+/** A frame Forts recorded into the replay of an archived match; `small` is the half-size preview. */
+export function replayShotUrl(matchId, index, small = false) {
+  return '/api/replay-shot?match=' + encodeURIComponent(matchId) + '&index=' + index + (small ? '&small=1' : '')
+    + '&token=' + encodeURIComponent(token);
+}
+
 export function mapImageUrl(name) {
   return '/api/map-image?name=' + encodeURIComponent(name || '') + '&token=' + encodeURIComponent(token);
 }

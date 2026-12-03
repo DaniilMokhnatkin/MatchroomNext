@@ -37,8 +37,29 @@ export function t(key, params) {
 
 export function has(key) { return key in dictionaries[language]; }
 
+// Intl formatters, made once per language and kind of format. Number#toLocaleString and
+// Date#toLocale*String build a new ICU formatter on every call: 6-30 µs each, which a
+// list of a hundred rows pays several times per render. The output is the same.
+const formatters = new Map();
+
+function formatter(name, make) {
+  const key = language + '|' + name;
+  let value = formatters.get(key);
+  if (!value) {
+    value = make(locale());
+    formatters.set(key, value);
+  }
+  return value;
+}
+
+const dates = (name, options) => formatter(name, tag => new Intl.DateTimeFormat(tag, options));
+const validDate = date => date instanceof Date ? !Number.isNaN(date.getTime()) : !!date;
+
 export function number(value, options) {
-  return Number(value).toLocaleString(locale(), options);
+  const format = options
+    ? formatter('n' + JSON.stringify(options), tag => new Intl.NumberFormat(tag, options))
+    : formatter('n', tag => new Intl.NumberFormat(tag));
+  return format.format(Number(value));
 }
 
 /** Signed number with a true minus sign: +26, −18, 0. */
@@ -48,37 +69,42 @@ export function signed(value) {
 }
 
 export function percent(value, digits = 0) {
-  return Number(value).toLocaleString(locale(), { style: 'percent', maximumFractionDigits: digits, minimumFractionDigits: digits });
+  return formatter('p' + digits, tag => new Intl.NumberFormat(tag, { style: 'percent', maximumFractionDigits: digits, minimumFractionDigits: digits }))
+    .format(Number(value));
 }
 
 export function dateLong(date) {
-  return date ? date.toLocaleDateString(locale(), { day: 'numeric', month: 'long', year: 'numeric' }) : '—';
+  return validDate(date) ? dates('dateLong', { day: 'numeric', month: 'long', year: 'numeric' }).format(date) : '—';
 }
 
 export function dateShort(date) {
-  return date ? date.toLocaleDateString(locale(), { day: '2-digit', month: '2-digit', year: 'numeric' }) : '—';
+  return validDate(date) ? dates('dateShort', { day: '2-digit', month: '2-digit', year: 'numeric' }).format(date) : '—';
 }
 
 export function dateCompact(date) {
-  return date ? date.toLocaleDateString(locale(), { day: 'numeric', month: 'short' }) : '—';
+  return validDate(date) ? dates('dateCompact', { day: 'numeric', month: 'short' }).format(date) : '—';
 }
 
 export function time(date, seconds = false) {
-  return date ? date.toLocaleTimeString(locale(), { hour: '2-digit', minute: '2-digit', ...(seconds ? { second: '2-digit' } : {}) }) : '—';
+  if (!validDate(date)) return '—';
+  return (seconds
+    ? dates('timeSeconds', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    : dates('time', { hour: '2-digit', minute: '2-digit' })).format(date);
 }
 
 export function dateTime(date) {
-  return date ? date.toLocaleString(locale(), { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
+  return validDate(date) ? dates('dateTime', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }).format(date) : '—';
 }
 
 export function dayLabel(date, now = new Date()) {
-  if (!date) return '—';
+  if (!validDate(date)) return '—';
   const yesterday = new Date(now);
   yesterday.setDate(now.getDate() - 1);
   if (date.toDateString() === now.toDateString()) return t('today');
   if (date.toDateString() === yesterday.toDateString()) return t('yesterday');
-  const sameYear = date.getFullYear() === now.getFullYear();
-  return date.toLocaleDateString(locale(), { weekday: 'short', day: 'numeric', month: 'long', ...(sameYear ? {} : { year: 'numeric' }) });
+  return date.getFullYear() === now.getFullYear()
+    ? dates('dayThisYear', { weekday: 'short', day: 'numeric', month: 'long' }).format(date)
+    : dates('dayOtherYear', { weekday: 'short', day: 'numeric', month: 'long', year: 'numeric' }).format(date);
 }
 
 /** Compact duration: 45 с / 12 мин / 3 ч. */

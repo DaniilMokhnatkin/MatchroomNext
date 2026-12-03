@@ -32,6 +32,7 @@
 }
 .radar-scope[data-level="queue"] { --scope: var(--loss); --period: 4.5s; }
 .radar-scope[data-level="recent"] { --scope: var(--accent); }
+.radar-scope[data-level="match"] { --scope: var(--info); }
 .radar-scope[data-level="playing"] { --scope: var(--win); }
 .radar-scope[data-level="unknown"] { --period: 9s; }
 .radar-scope svg { position: absolute; inset: 0; width: 100%; height: 100%; }

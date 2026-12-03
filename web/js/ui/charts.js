@@ -4,7 +4,7 @@
 // Charts are keyed by that signature too: the hover handlers close over the
 // marker and tip they were built with, so a chart whose data changed must be
 // replaced, never patched (patching kept the old nodes but the new handlers).
-import { h, s } from '../lib/dom.js';
+import { h, s, lazy } from '../lib/dom.js';
 import { number, signed, dateCompact, time } from '../lib/i18n.js';
 import { formatMetric } from '../domain/analysis.js';
 
@@ -39,7 +39,17 @@ export function smoothPath(coords) {
   return d;
 }
 
-export function ratingChart(points, { onSelect, label, sig = '', dots = false, peakLabel = '' } = {}) {
+/**
+ * The rating line. With a `sig` naming its data the chart is built only when that changes;
+ * the sig is part of its key too, so a changed chart is replaced whole, never patched (its
+ * hover closures belong to the elements they were built with).
+ */
+export function ratingChart(points, options = {}) {
+  const sig = options.sig ? 'rating:' + options.sig : '';
+  return sig ? lazy('div', { key: sig, sig }, () => buildRatingChart(points, options)) : buildRatingChart(points, options);
+}
+
+function buildRatingChart(points, { onSelect, label, sig = '', dots = false, peakLabel = '' } = {}) {
   const W = 1000, H = 300;
   const scores = points.map(p => p.score);
   let lo = Math.min(...scores), hi = Math.max(...scores);
@@ -147,7 +157,12 @@ export function ratingChart(points, { onSelect, label, sig = '', dots = false, p
 }
 
 /** Damage lead over time: above the line you are ahead, below it the opponent. */
-export function momentumChart(points, { label, marker = null, sig = '' } = {}) {
+export function momentumChart(points, options = {}) {
+  const sig = options.sig ? 'momentum:' + options.sig : '';
+  return sig ? lazy('figure', { key: sig, sig }, () => buildMomentumChart(points, options)) : buildMomentumChart(points, options);
+}
+
+function buildMomentumChart(points, { label, marker = null, sig = '' } = {}) {
   const W = 1000, H = 220;
   const end = points.at(-1)?.t || 1;
   const peak = Math.max(1, ...points.map(p => Math.abs(p.diff)));

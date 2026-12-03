@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { matchFeed, hourWindows, pointsToPlace } from '../js/domain/radar.js';
 
-const event = (steam_id, delta, detected_at) => ({ steam_id, delta, detected_at, before_score: 5000, score: 5000 + delta });
+const event = (steam_id, delta, detected_at, extra = {}) => ({
+  steam_id, delta, detected_at, before_score: 5000, score: 5000 + delta, result: delta > 0 ? 'win' : 'loss', ...extra,
+});
 
 test('opposite score changes close together become one probable game', () => {
   const feed = matchFeed([
@@ -20,6 +22,24 @@ test('the closest opposite change is the partner', () => {
   assert.deepEqual(feed.map(item => item.kind), ['single', 'pair']);
   assert.equal(feed[0].event.steam_id, 'b');
   assert.equal(feed[1].loser.steam_id, 'c');
+});
+
+test('opponents are paired by their stakes, booked together at the start', () => {
+  // The win is seen at once, the loss only from the final upload much later.
+  const feed = matchFeed([
+    event('a', 13, 2000, { started_at: 800 }), event('b', -19, 2600, { started_at: 805 }),
+    event('c', -14, 2010, { started_at: 1500 }),
+  ]);
+  assert.equal(feed.find(item => item.kind === 'pair').loser.steam_id, 'b');
+});
+
+test('games still on and games without a result are never paired', () => {
+  const feed = matchFeed([
+    event('a', -25, 1000, { result: 'pending', started_at: 1000 }),
+    event('b', -19, 1010, { result: null }),
+    event('c', 20, 1005),
+  ]);
+  assert.deepEqual(feed.map(item => item.kind), ['single', 'single', 'single']);
 });
 
 test('busy and quiet hours, quiet ones only in the daytime', () => {

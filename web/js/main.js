@@ -66,7 +66,18 @@ function syncDialogs() {
   }
 }
 
+// A hidden window (in the tray, minimized) shows nothing: its renders wait until it is shown.
+let renderWaiting = false;
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && renderWaiting) store.flush();
+});
+
 store.subscribe(state => {
+  if (document.hidden) {
+    renderWaiting = true;
+    return;
+  }
+  renderWaiting = false;
   patch(root, appView(state, ctx));
   root.removeAttribute('aria-busy');
   syncDialogs();

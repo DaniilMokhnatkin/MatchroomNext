@@ -7,10 +7,52 @@ from datetime import datetime
 import os
 from pathlib import Path
 import re
+import threading
+import time
 
 QUIET_SECONDS = 2
 SCAN_INTERVAL = 2
 STAMP = re.compile(r'(20\d{6}_\d{6})(?:\D|$)')
+# One directory listing per folder serves every watcher that asks within this time.
+LISTING_TTL = 0.8
+
+_listing_lock = threading.Lock()
+_listings: dict[str, tuple[float, list, int]] = {}
+
+
+def folder_replays(folder) -> list[tuple[Path, os.stat_result]]:
+    """The *.fwr files of a folder, each with the size and times its directory entry holds.
+
+    Three watchers (archive, casual games, player base) look at the same folder every
+    second or two; a stat call per file made that cost grow with every replay kept. On
+    Windows the listing itself carries size and times, so a file seen before and
+    unchanged needs nothing more. A file still being written may show stale values in
+    the listing, so a watcher stats a file again before it acts on it.
+    Raises OSError when the folder cannot be listed.
+    """
+    folder = Path(folder)
+    key = os.path.normcase(str(folder))
+    now = time.monotonic()
+    # A file created, renamed or removed changes the folder's own time: the copy is stale then.
+    changed = os.stat(folder).st_mtime_ns
+    with _listing_lock:
+        cached = _listings.get(key)
+        if cached and 0 <= now - cached[0] < LISTING_TTL and cached[2] == changed:
+            return cached[1]
+    entries = []
+    with os.scandir(folder) as found:
+        for entry in found:
+            # glob('*.fwr') matched without regard to case on Windows; so does this.
+            if not entry.name.lower().endswith('.fwr'):
+                continue
+            try:
+                if entry.is_file():
+                    entries.append((folder / entry.name, entry.stat()))
+            except OSError:
+                continue
+    with _listing_lock:
+        _listings[key] = (now, entries, changed)
+    return entries
 
 if os.name == 'nt':
     _kernel = ctypes.WinDLL('kernel32', use_last_error=True)

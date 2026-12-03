@@ -302,25 +302,35 @@ class DemoRadar:
         now = self.checked_at
         tiers = ['fpl', 'top20', 'top80']
         extra = {name: str(int(SELF) + index + 20) for index, name in enumerate(RADAR_EXTRA)}
-        # Every state the radar knows: one search, two who just played each other, a fresh win, someone in Forts.
+        # Every state the radar knows: one search, two who just played each other, a fresh win,
+        # two in a ranked game (their stakes booked together), someone in Forts.
         evidence = {extra['Ember']: 'queue', ENEMY: 'recent', extra['Lighthouse']: 'recent', extra['Quarry']: 'recent',
-                    OTHER: 'playing', extra['Gale']: 'playing'}
+                    extra['Anvil']: 'match', extra['Cinder']: 'match', OTHER: 'playing', extra['Gale']: 'playing'}
+
+        def game(steam_id, before, after, before_rank, rank, ended, result, started=None):
+            started = ended - 1200 if started is None else started
+            return {'steam_id': steam_id, 'before_score': before,
+                    'score': after, 'before_rank': before_rank, 'rank': rank, 'detected_at': ended,
+                    'since': started - 30, 'result': result, 'started_at': started}
+
         events = [
-            {'steam_id': ENEMY, 'before_score': 4910, 'score': 4936, 'before_rank': 18, 'rank': 17, 'detected_at': now - 180},
-            {'steam_id': extra['Lighthouse'], 'before_score': 5187, 'score': 5209, 'before_rank': 3, 'rank': 2, 'detected_at': now - 260},
-            {'steam_id': extra['Quarry'], 'before_score': 5184, 'score': 5167, 'before_rank': 3, 'rank': 4, 'detected_at': now - 235},
-            {'steam_id': OTHER, 'before_score': 3159, 'score': 3141, 'before_rank': 121, 'rank': 123, 'detected_at': now - 420},
-            {'steam_id': extra['Talon'], 'before_score': 4870, 'score': 4894, 'before_rank': 21, 'rank': 18, 'detected_at': now - 3 * 3600},
-            {'steam_id': extra['Anvil'], 'before_score': 5060, 'score': 5041, 'before_rank': 10, 'rank': 11, 'detected_at': now - 3 * 3600 + 50},
-            {'steam_id': extra['Cinder'], 'before_score': 4959, 'score': 4978, 'before_rank': 15, 'rank': 14, 'detected_at': now - 26 * 3600},
-            {'steam_id': extra['Sundown'], 'before_score': 5251, 'score': 5230, 'before_rank': 1, 'rank': 1, 'detected_at': now - 27 * 3600},
+            game(extra['Anvil'], 5060, 5041, 10, 11, now - 540, 'pending', started=now - 540),
+            game(extra['Cinder'], 4978, 4959, 14, 15, now - 545, 'pending', started=now - 545),
+            game(ENEMY, 4910, 4936, 18, 17, now - 180, 'win'),
+            game(extra['Lighthouse'], 5187, 5209, 3, 2, now - 260, 'win', started=now - 1500),
+            game(extra['Quarry'], 5184, 5167, 3, 4, now - 235, 'loss', started=now - 1505),
+            game(OTHER, 3159, 3141, 121, 123, now - 420, 'loss'),
+            game(extra['Talon'], 4870, 4894, 21, 18, now - 3 * 3600, 'win'),
+            game(extra['Sundown'], 5251, 5230, 1, 1, now - 27 * 3600, 'loss'),
+            game(extra['Rampart'], 5002, 4981, 9, 9, now - 30 * 3600, None),
         ]
-        for event in events:
-            event['delta'] = event['score'] - event['before_score']
+        for index, event in enumerate(events):
+            event.update(id=index + 1, delta=event['score'] - event['before_score'])
         last = {event['steam_id']: event['detected_at'] for event in reversed(events)}
-        last.update({extra['Ember']: now - 2 * 3600, extra['Gale']: now - 5 * 3600, extra['Rampart']: now - 3 * 86400,
-                     extra['Keystone']: now - 9 * 86400})
-        recent = {event['steam_id']: event for event in events if now - event['detected_at'] <= 600}
+        last.update({extra['Ember']: now - 2 * 3600, extra['Gale']: now - 5 * 3600, extra['Keystone']: now - 9 * 86400})
+        recent = {event['steam_id']: event for event in events
+                  if event['result'] in ('win', 'loss') and now - event['detected_at'] <= 600}
+        playing = {event['steam_id']: event for event in events if event['result'] == 'pending'}
         rows = [{'steam_id': steam_id, 'name': name, 'tier': 'fpl' if rank <= 20 else 'top80', 'rank': rank - 1,
                  'score': points + 26} for steam_id, name, rank, points, _chance in RIVALS]
         for index, name in enumerate(RADAR_EXTRA):
@@ -328,7 +338,8 @@ class DemoRadar:
                          'rank': index + 1 + (index > 7), 'score': 5230 - index * 21})
         for row in rows:
             row.update(evidence=evidence.get(row['steam_id'], 'unknown') if self.enabled else 'unknown',
-                       recent_change=recent.get(row['steam_id']), last_active_at=last.get(row['steam_id']))
+                       recent_change=recent.get(row['steam_id']), current_game=playing.get(row['steam_id']),
+                       last_active_at=last.get(row['steam_id']))
         moves = {extra['Lighthouse']: 1, extra['Quarry']: -1, extra['Anvil']: -1, ENEMY: 1}
         top = [dict(row, rank_change=moves.get(row['steam_id'], 0), new_entry=row['steam_id'] == extra['Talon'])
                for row in sorted((p for p in rows if p['rank'] <= 20), key=lambda p: p['rank'])[:20]]

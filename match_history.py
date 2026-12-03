@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
-from ranked_scores import counters_advance, result_counters
+from ranked_scores import counters_advance, progress, result_counters
 from ranking_seasons import board_unknown_message, current_season, leaderboard_name, season_end_date
 
 RANKED_REPLAY_PATTERN = re.compile(r'^(?P<season>[1-9][0-9]{0,2})_', re.IGNORECASE)
@@ -578,16 +578,26 @@ class History:
                     (season, steam_id, observed_at)).fetchone()
             if not anchor or None in anchor[3:]:
                 anchor = self._rating_baseline(json.loads(raw), season, steam_id, ended)
-        query = 'SELECT rank,score,total,observed_at FROM ranking_snapshots WHERE season=? AND steam_id=?'
+        query = ('SELECT rank,score,total,observed_at,wins,losses FROM ranking_snapshots '
+                 'WHERE season=? AND steam_id=? AND rank IS NOT NULL')
         args = (season, steam_id)
         if anchor:
-            _, score, checked_at, wins, losses = anchor
-            query += ' AND observed_at>=? AND wins>=? AND losses>=? AND (score=? OR wins>? OR losses>?)'
-            args += (checked_at - 60, wins, losses, score, wins, losses)
-        row = self.db.execute(query + ' AND rank IS NOT NULL ORDER BY observed_at DESC LIMIT 1', args).fetchone()
-        if row:
-            return dict(zip(('rank', 'score', 'total', 'observed_at'), row))
-        return None
+            query += ' AND observed_at>=? AND wins IS NOT NULL AND losses IS NOT NULL'
+            args += (anchor[2] - 60,)
+        rows = self.db.execute(query + ' ORDER BY observed_at DESC LIMIT 200', args).fetchall()
+        if anchor:
+            # Only the anchored state and later ones. A won game turns its stake (a loss)
+            # back into a win, so the later row may have one loss fewer.
+            _, score, _, wins, losses = anchor
+            rows = [r for r in rows if counters_advance((wins, losses), (r[4], r[5]))
+                    and (r[1] == score or (r[4], r[5]) != (wins, losses))]
+        if not rows:
+            return None
+        # Steam may answer from a stale copy after a newer one: the furthest state wins,
+        # its latest look gives the current rank.
+        known = [r for r in rows if None not in (r[4], r[5])]
+        row = max(known, key=lambda r: (progress((r[4], r[5])), r[3])) if known else rows[0]
+        return dict(zip(('rank', 'score', 'total', 'observed_at'), row[:4]))
 
     def snapshot(self, since=None):
         with self.lock:
@@ -1452,6 +1462,7 @@ class History:
             self.commander_sync = (folder, len(commanders), self.revision)
 
     def scan_once(self):
+        from replay_files import folder_replays
         with self.lock:
             config = dict(self.config)
         if not config['enabled']:
@@ -1466,11 +1477,11 @@ class History:
                 folder_errors.append(f'Папка недоступна: {folder}')
                 continue
             try:
-                paths = list(directory.glob('*.fwr'))
+                listing = folder_replays(directory)
             except OSError as exc:
                 folder_errors.append(str(exc))
                 continue
-            for path in paths:
+            for path, listed in listing:
                 if self.stop_event.is_set():
                     break
                 key = str(path)
@@ -1479,6 +1490,13 @@ class History:
                     self.seen[key] = None
                     continue
                 try:
+                    # An imported replay that the listing shows unchanged needs no stat call:
+                    # with thousands of replays that call was most of every scan.
+                    quick = (listed.st_size, listed.st_mtime_ns)
+                    if key in self.header_seen and quick in (self.seen.get(key), self.imported.get(key)):
+                        self.seen[key] = quick
+                        checked += 1
+                        continue
                     stat = path.stat()
                     fingerprint = (stat.st_size, stat.st_mtime_ns)
                     checked += 1

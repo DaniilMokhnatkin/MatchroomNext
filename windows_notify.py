@@ -33,7 +33,7 @@ BLOCKED = ('DisabledForApplication', 'DisabledForUser', 'DisabledByGroupPolicy',
 TEXTS = {
     'ru': {
         'queue': ('Сильные игроки ищут рейтинг', 'Сейчас в поиске: {names}.'),
-        'recent': ('Сильные игроки в рейтинге', 'Очки только что сдвинулись: {names}.'),
+        'recent': ('Сильные игроки закончили матч', 'Только что закончили рейтинговый матч: {names}.'),
         'room': 'Новая комната',
         'rooms': 'Новые комнаты',
         'more': '{names} и ещё {count}',
@@ -44,7 +44,7 @@ TEXTS = {
     },
     'en': {
         'queue': ('Strong players in ranked queue', 'Searching now: {names}.'),
-        'recent': ('Strong players are playing ranked', 'Score just moved: {names}.'),
+        'recent': ('Strong players finished a ranked game', 'Just finished a ranked game: {names}.'),
         'room': 'New room',
         'rooms': 'New rooms',
         'more': '{names} and {count} more',

@@ -264,7 +264,7 @@ namespace MatchroomNext
         string url;
         // A verified update the service handed over; applied when the service has stopped.
         string pendingUpdate, pendingDigest;
-        bool coreReady, navigated, closing, serviceFailed, started;
+        bool coreReady, navigated, closing, serviceFailed, started, pageShown;
         // The close button only hides the window; "Exit" in the tray (or the app) really quits.
         bool exiting;
         // Started by Windows at sign-in (--headless): stay in the tray until the user opens the window.
@@ -370,6 +370,16 @@ namespace MatchroomNext
         {
             base.OnShown(e);
             Startup();
+        }
+
+        // A minimized window shows nothing. Hiding the browser tells the page so (document.hidden):
+        // it polls slowly and stops animating instead of running at full speed next to Forts.
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (!pageShown) return;
+            bool visible = WindowState != FormWindowState.Minimized;
+            if (web.Visible != visible) web.Visible = visible;
         }
 
         void Startup()
@@ -606,7 +616,9 @@ namespace MatchroomNext
             };
             core.NavigationCompleted += delegate
             {
-                if (!web.Visible) { web.Visible = true; splash.Visible = false; }
+                pageShown = true;
+                splash.Visible = false;
+                if (!web.Visible && WindowState != FormWindowState.Minimized) web.Visible = true;
             };
             core.ProcessFailed += delegate (object s, CoreWebView2ProcessFailedEventArgs e)
             {

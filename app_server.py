@@ -6,6 +6,7 @@ pages are only served for a localhost Host header (DNS-rebinding guard).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -57,7 +58,7 @@ def make_server(initial: list[dict], default_my_id: str | None = None, history=N
                 app_version='dev', installer_path=None, autostart_getter=None,
                 autostart_setter=None, radar=None, port=0, lobbies=None,
                 window_mode=False, on_window_state=None, notifier=None, update_parent_pid=None, update_handoff=None,
-                live=None, casual=None, players=None):
+                live=None, casual=None, players=None, shots=None):
     token = secrets.token_urlsafe(32)
     template = (WEB / 'index.html').read_text(encoding='utf-8')
     from commander_names import COMMANDER_NAMES
@@ -122,7 +123,7 @@ def make_server(initial: list[dict], default_my_id: str | None = None, history=N
                 while chunk := stream.read(1024 * 1024):
                     self.wfile.write(chunk)
 
-        def state(self, since=None):
+        def state(self, since=None, known=None):
             lobby_state = lobbies.snapshot() if lobbies else None
             if history and lobby_state and lobby_state.get('game_running') and lobby_state.get('fresh'):
                 sync_owner = getattr(history, 'sync_steam_owner', None)
@@ -159,6 +160,15 @@ def make_server(initial: list[dict], default_my_id: str | None = None, history=N
             if casual:
                 status = casual.snapshot('-')
                 value['casual_status'] = dict(status['status'], revision=status['revision'])
+            # The radar and lobby snapshots are large and change far less often than the
+            # client polls (every 30 s and 6 s against 1.5 s). A part the client already
+            # holds goes back as its digest alone: no transfer, no parse, no render.
+            for part in ('ranked_radar', 'lobbies'):
+                if part in value:
+                    digest = hashlib.sha1(json.dumps(value[part], sort_keys=True, default=str).encode('utf-8')).hexdigest()[:16]
+                    value[part + '_digest'] = digest
+                    if (known or {}).get(part) == digest:
+                        del value[part]
             return value
 
         def authorized(self):
@@ -229,6 +239,21 @@ def make_server(initial: list[dict], default_my_id: str | None = None, history=N
                 except (OSError, RuntimeError, ValueError):
                     self.respond(404, {'error': 'Map image unavailable'})
                 return
+            if route == '/api/replay-shot' and parse_qs(parsed.query).get('token', [None])[0] == token:
+                # A frame Forts recorded into the replay. Like the map image it is an <img>
+                # source, so the token comes in the address; the file comes from the archive.
+                try:
+                    query = parse_qs(parsed.query)
+                    index = int(query.get('index', ['-1'])[0])
+                    path = (history.replay_path(query.get('match', [''])[0][:200])
+                            if shots and history and hasattr(history, 'replay_path') else None)
+                    data = shots.image(path, index, small=query.get('small', ['0'])[0] == '1') if path else None
+                    if not data:
+                        raise ValueError('No such screenshot')
+                    self.send_bytes(200, data, 'image/png', cache='private, max-age=86400')
+                except (OSError, RuntimeError, ValueError):
+                    self.respond(404, {'error': 'Screenshot unavailable'})
+                return
             if route == '/' and self.local_host():
                 self.respond(200, page(), html=True)
                 return
@@ -249,7 +274,8 @@ def make_server(initial: list[dict], default_my_id: str | None = None, history=N
                 # Every poll says whether the window has focus: toasts wait for the background.
                 if notifier and 'focus' in args:
                     notifier.client_focus(args['focus'][0] == '1')
-                self.respond(200, self.state(args.get('since', [None])[0]))
+                self.respond(200, self.state(args.get('since', [None])[0],
+                                             {'ranked_radar': args.get('rr', [None])[0], 'lobbies': args.get('lb', [None])[0]}))
             elif route in ('/api/lobbies', '/api/lobbies/export') and lobbies:
                 self.respond(200, lobbies.snapshot(), download=route.endswith('/export'))
             elif route == '/api/activity':
@@ -277,6 +303,10 @@ def make_server(initial: list[dict], default_my_id: str | None = None, history=N
                     key = players.find_key(args['file'][0][:260]) or ''
                 result = players.analysis(key, include_player_curves=args.get('series') == ['1']) if re.fullmatch(r'[0-9a-f]{40}', key) else None
                 self.respond(200 if result else 404, result or {'error': 'Разбор этого реплея ещё не готов.'})
+            elif route == '/api/replay-shots':
+                path = (history.replay_path(args.get('match', [''])[0][:200])
+                        if shots and history and hasattr(history, 'replay_path') else None)
+                self.respond(200, {'shots': shots.listing(path) if path else []})
             elif route == '/api/live' and live:
                 self.respond(200, live.snapshot())
             elif route == '/api/installer':

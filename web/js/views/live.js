@@ -43,7 +43,8 @@ function stepper(live) {
     },
     h('span', { class: 'live-step-mark', 'aria-hidden': 'true' }, index < current ? icon('check', 'icon-sm') : String(index + 1)),
     h('span', { class: 'live-step-label' }, t('phase_' + phase)),
-    index === current && live.since ? h('span', { class: 'live-step-time num muted' }, since(live)) : null)));
+    // The controller keeps this text current every second in place, without a render.
+    index === current && live.since ? h('span', { class: 'live-step-time num muted', 'data-since': live.since }, since(live)) : null)));
 }
 
 function sideCard(state, live, { id, summary, board, tone, label, hidden, internal }) {

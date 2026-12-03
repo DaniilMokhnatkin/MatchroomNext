@@ -2,14 +2,15 @@
 // Views read the store and call these functions; they never fetch directly.
 import { createStore } from '../lib/store.js';
 import { api } from '../lib/api.js';
-import { t, setLanguage, getLanguage } from '../lib/i18n.js';
+import { t, setLanguage, getLanguage, duration } from '../lib/i18n.js';
 import { sortMatches, boardKey, pair, validSteamId, isDeveloper } from '../domain/matches.js';
 import { VIEWS, routeHash } from '../lib/router.js';
 import { stableBody } from '../domain/sync.js';
 import { motionEnabled, setMotion } from '../lib/motion.js';
 
 const POLL_MS = 1500;
-const FULL_SYNC_MS = 30000;
+// The server sends the archive whenever its revision moves; the full answer is only a safety net.
+const FULL_SYNC_MS = 10 * 60 * 1000;
 const BOARD_TTL_MS = 60000;
 
 export const store = createStore({
@@ -27,13 +28,15 @@ export const store = createStore({
   encounters: {},
   radar: { status: 'checking', enabled: true, players: [], top: [], events: [] },
   lobbies: { status: 'checking', lobbies: [], favorites: [] },
-  matchesUi: { query: '', season: '', result: '', opponent: '', map: '', commander: '', tier: '', period: '', moreFilters: false, limit: 80, tab: 'summary', noteEdit: null, noteDraft: '' },
+  matchesUi: { query: '', season: '', result: '', opponent: '', map: '', commander: '', tier: '', period: '', moreFilters: false, limit: 80, tab: 'summary', noteEdit: null, noteDraft: '', shot: null },
   overviewUi: { season: null },
   radarUi: { tier: '', query: '', limit: 60, refreshing: false },
   casual: { revision: null, games: [], loaded: false },
   update: { available: false, version: '', busy: false, error: '' },
   dossiers: {},
   replays: {},
+  // Frames Forts recorded into ranked replays, by match id: { list, loading }.
+  shots: {},
   replayChartUi: {},
   dossierUi: { scope: 'auto', limit: 40, noteEdit: null, noteDraft: '' },
   liveUi: { allRows: false, arcade: false, arcadeGame: 'artillery' },
@@ -154,13 +157,18 @@ export function applyState(next) {
   const oldOwner = ownerId(before);
   const oldSeason = before.app.active_season;
   const oldFirst = before.matches[0]?.match_id;
-  const { matches, ranked_radar: radar, lobbies, ...app } = next;
+  const { matches, ranked_radar: radar, lobbies, ranked_radar_digest: radarDigest, lobbies_digest: lobbiesDigest, ...app } = next;
   const patch = { app: { ...before.app, ...app }, revision: next.revision ?? before.revision, loaded: true, connection: 'ok' };
+  // A part the server left out is unchanged: keep it and its digest.
+  if (radar && radarDigest) patch.radarDigest = radarDigest;
+  if (lobbies && lobbiesDigest) patch.lobbiesDigest = lobbiesDigest;
 
   if (next.language && next.language !== getLanguage()) setLanguage(next.language);
 
   let newMatch = null;
-  if (matches) {
+  // The same revision means the same archive: keep the sorted array, and with it every
+  // cache keyed on it (a full answer now and then must not make every view start over).
+  if (matches && !(next.revision && next.revision === before.revision && before.matches.length === matches.length)) {
     patch.matches = sortMatches(matches);
     // Encounter results are keyed by the archive revision, so they stay valid until the archive changes.
     const first = patch.matches[0]?.match_id;
@@ -292,6 +300,19 @@ export async function loadReplay(id, force = false) {
   }
 }
 
+/** The screenshots of a match's replay: read once by the service, then cached on disk. */
+export async function loadShots(matchId) {
+  const cached = store.get().shots[matchId];
+  if (!matchId || cached?.loading || cached?.list) return;
+  store.merge('shots', { [matchId]: { loading: true } });
+  try {
+    const data = await api('/api/replay-shots?match=' + encodeURIComponent(matchId));
+    store.merge('shots', { [matchId]: { list: data.shots || [], loading: false } });
+  } catch {
+    store.merge('shots', { [matchId]: { list: [], loading: false } });
+  }
+}
+
 export async function loadReplayPlayerCurves(id) {
   const cached = store.get().replays[id];
   if (!cached?.data || cached.data.player_curves || cached.curvesState) return;
@@ -345,6 +366,9 @@ export async function sync(force = false) {
     // The focus flag keeps Windows notifications away while Next is in front.
     const query = new URLSearchParams({ focus: document.hasFocus() ? '1' : '0' });
     if (!full) query.set('since', state.revision);
+    // The radar and lobbies the window already holds: the server sends them again only when changed.
+    if (state.radarDigest) query.set('rr', state.radarDigest);
+    if (state.lobbiesDigest) query.set('lb', state.lobbiesDigest);
     const response = await api('/api/state?' + query, undefined, { raw: true });
     const body = await response.text();
     if (!response.ok) throw new Error(body);
@@ -377,17 +401,20 @@ export function startPolling() {
     // A hidden window still polls (the server stops after a few minutes without a client), only slower.
     setTimeout(loop, document.hidden ? HIDDEN_POLL_MS : POLL_MS);
   };
-  // The live phase timer counts seconds; nothing else on screen needs a 1 s tick.
+  // The live phase timer counts seconds. Its text is set in place: a render of the whole
+  // app every second, for the whole length of a match, cost a weak PC dearly next to Forts.
   setInterval(() => {
-    const state = store.get();
-    if (!document.hidden && state.route.view === 'live' && ['queue', 'select', 'loading', 'playing'].includes(state.app.live_match?.phase)) {
-      store.set({ tick: Date.now() });
+    if (document.hidden) return;
+    for (const node of document.querySelectorAll('.live-step-time[data-since]')) {
+      const text = duration(Math.max(0, Math.round(Date.now() / 1000 - Number(node.dataset.since))));
+      if (node.textContent !== text) node.textContent = text;
     }
   }, 1000);
   loop();
-  window.addEventListener('focus', () => sync(true));
+  // Coming back from Forts asks for what changed, not for the whole archive again.
+  window.addEventListener('focus', () => sync());
   window.addEventListener('blur', () => sync());
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) sync(true); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) sync(); });
   setInterval(() => { if (!document.hidden) loadOwner(); }, 60000);
 }
 

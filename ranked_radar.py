@@ -19,7 +19,32 @@ POLL_SECONDS = 30
 PRESENCE_SECONDS = 25  # One public lookup per cycle; native rank and presence have their own poll.
 FRESH_SECONDS = 120
 RECENT_SECONDS = 600
+# Forts books a ranked game as a loss when it starts (the stake) and turns it into a win
+# if it is won. A stake shows that a game is on; one still open this long ended as a loss.
+IN_GAME_SECONDS = 45 * 60
+MAX_GAME_SECONDS = 90 * 60
+# A later upload with the same counters is the final one of a lost game only this long after
+# the stake: commander select and loading may upload again.
+MIN_GAME_SECONDS = 3 * 60
 TIER_ORDER = {'fpl': 0, 'top20': 1, 'top80': 2, 'current': 3, 'watched': 4}
+EVIDENCE_LEVELS = {'queue': 4, 'recent': 3, 'match': 2, 'playing': 1, 'unknown': 0}
+EVENT_FIELDS = ('id', 'steam_id', 'before_score', 'score', 'before_rank', 'rank', 'detected_at', 'since',
+                'result', 'started_at', 'wins', 'losses', 'last_match')
+
+
+def last_match(row):
+    stamp = (row.get('details') or {}).get('last_match') if isinstance(row, dict) else None
+    return stamp if type(stamp) is int and stamp > 0 else None
+
+
+def event_view(row):
+    """An event row for the client; the score change is known only when both ends are."""
+    event = dict(zip(EVENT_FIELDS, row))
+    event['delta'] = (event['score'] - event['before_score']
+                      if event['score'] is not None and event['before_score'] is not None else None)
+    for key in ('wins', 'losses', 'last_match'):
+        event.pop(key)
+    return event
 
 
 def danger_tier(player, current_top=False):
@@ -68,8 +93,16 @@ class RankedRadar:
             id INTEGER PRIMARY KEY, season INTEGER, steam_id TEXT, before_score INTEGER,
             score INTEGER, before_rank INTEGER, rank INTEGER, detected_at REAL, since REAL,
             verified INTEGER NOT NULL DEFAULT 0)''')
-        if 'verified' not in {r[1] for r in self.db.execute('PRAGMA table_info(events)')}:
+        columns = {r[1] for r in self.db.execute('PRAGMA table_info(events)')}
+        if 'verified' not in columns:
             self.db.execute('ALTER TABLE events ADD COLUMN verified INTEGER NOT NULL DEFAULT 0')
+        # result: 'pending' (the stake is booked, the game is on), 'win', 'loss', 'unknown'.
+        # Older rows have none: they were read before the stake was understood, so a won
+        # game could show as its stake, a loss. Their result is not shown.
+        for column, kind in (('result', 'TEXT'), ('started_at', 'REAL'), ('wins', 'INTEGER'),
+                             ('losses', 'INTEGER'), ('last_match', 'INTEGER')):
+            if column not in columns:
+                self.db.execute(f'ALTER TABLE events ADD COLUMN {column} {kind}')
         settings = dict(self.db.execute('SELECT key,value FROM settings'))
         self.enabled = bool(settings.get('enabled', 1))
         # Windows notifications are opt-in (Settings → Notifications).
@@ -198,12 +231,11 @@ class RankedRadar:
             if previous and None not in before and (None in after or not counters_advance(before, after)):
                 next_baseline[sid] = previous
                 continue
-            if (continuous and counters_advance(before, after) and after != before
-                    and row['score'] != previous['score']):
-                self.db.execute('''INSERT INTO events
-                    (season,steam_id,before_score,score,before_rank,rank,detected_at,since,verified)
-                    VALUES (?,?,?,?,?,?,?,?,1)''', (season, sid, previous['score'], row['score'],
-                    previous['rank'], row['rank'], now, previous['observed_at']))
+            if None not in after and not self._track_game(season, sid, row, previous if continuous else None, now):
+                # Older than the stake the radar already saw: Steam answered from a stale copy.
+                if previous:
+                    next_baseline[sid] = previous
+                continue
             old = self.db.execute('SELECT name,was_top FROM samples WHERE season=? AND steam_id=?',
                                   (season, sid)).fetchone()
             name = row.get('name') or (old[0] if old else None) or self.roster.get(sid, {}).get('name') or sid
@@ -228,6 +260,104 @@ class RankedRadar:
                 self.board_sink(season, accepted, observed_at=now)
             except Exception:
                 logging.exception('Board sink failed')
+
+    def _pending(self, season, sid):
+        row = self.db.execute(f'SELECT {",".join(EVENT_FIELDS)} FROM events WHERE season=? AND steam_id=? '
+                              "AND result='pending' ORDER BY id DESC LIMIT 1", (season, sid)).fetchone()
+        return dict(zip(EVENT_FIELDS, row)) if row else None
+
+    @staticmethod
+    def _moment(row, earliest, now):
+        """When the entry changed: the game's own timestamp if it is plausible, else now."""
+        stamp = last_match(row)
+        return stamp if stamp and earliest - 300 <= stamp <= now + 60 else now
+
+    def _open_game(self, season, sid, reference, row, now):
+        """The stake is booked: a ranked game has started. `reference` is the entry before it."""
+        wins, losses = result_counters(row)
+        since = reference.get('observed_at') if reference else None
+        started = self._moment(row, since or now, now)
+        self.db.execute('''INSERT INTO events (season,steam_id,before_score,score,before_rank,rank,detected_at,
+            since,verified,result,started_at,wins,losses,last_match) VALUES (?,?,?,?,?,?,?,?,1,'pending',?,?,?,?)''',
+            (season, sid, reference and reference['score'], row['score'], reference and reference['rank'],
+             row['rank'], started, since, started, wins, losses, last_match(row)))
+
+    def _record_win(self, season, sid, reference, row, now):
+        """A won game whose stake the radar did not see: the change is known only from `reference`."""
+        wins, losses = result_counters(row)
+        since = reference.get('observed_at') if reference else None
+        self.db.execute('''INSERT INTO events (season,steam_id,before_score,score,before_rank,rank,detected_at,
+            since,verified,result,started_at,wins,losses,last_match) VALUES (?,?,?,?,?,?,?,?,1,'win',NULL,?,?,?)''',
+            (season, sid, reference and reference['score'], row['score'], reference and reference['rank'],
+             row['rank'], self._moment(row, since or now, now), since, wins, losses, last_match(row)))
+
+    def _close_game(self, game, result, row, now, ended=None):
+        """The game of `game` ended. A win carries the final entry; a loss keeps the stake's."""
+        if ended is None:
+            ended = self._moment(row, game['started_at'] or now, now) if row else now
+        if row and result == 'win':
+            wins, losses = result_counters(row)
+            self.db.execute('UPDATE events SET result=?,score=?,rank=?,wins=?,losses=?,last_match=?,detected_at=? '
+                            'WHERE id=?', (result, row['score'], row['rank'], wins, losses, last_match(row),
+                                           ended, game['id']))
+        elif result == 'win':
+            # Won, but the entry already moved on to the next game: the final score is unknown.
+            self.db.execute('UPDATE events SET result=?,score=NULL,rank=NULL,detected_at=? WHERE id=?',
+                            (result, now, game['id']))
+        else:
+            self.db.execute('UPDATE events SET result=?,detected_at=? WHERE id=?', (result, ended, game['id']))
+
+    def _track_game(self, season, sid, row, previous, now):
+        """Read one entry's move as ranked games and record them.
+
+        A stake (one more loss, the score down) starts a game; the same loss turning into a
+        win (wins + 1, losses - 1) ends it as won. A lost game changes nothing more, so it
+        ends when Forts stamps its final upload, when the next stake comes, or after
+        MAX_GAME_SECONDS. `previous` is the entry seen just before, if it is fresh.
+        Returns False for a row older than the open game's stake.
+        """
+        counts = result_counters(row)
+        game = self._pending(season, sid)
+        if game:
+            known = (game['wins'], game['losses'])
+            if not counters_advance(known, counts):
+                return False
+            wins, losses = known
+            if counts == known:
+                stamp, booked, started = last_match(row), game['last_match'], game['started_at'] or now
+                if stamp and booked and stamp - booked >= MIN_GAME_SECONDS:
+                    self._close_game(game, 'loss', row, now)   # the final upload of a lost game
+                elif now - started > MAX_GAME_SECONDS:
+                    self._close_game(game, 'loss', None, now, ended=started)   # when it ended is not known
+                return True
+            if counts == (wins + 1, losses - 1):
+                self._close_game(game, 'win', row, now)
+                return True
+            stake_state = {'score': game['score'], 'rank': game['rank'], 'observed_at': game['started_at']}
+            if counts == (wins, losses + 1):
+                # The stake stayed a loss, and the next game has started.
+                self._close_game(game, 'loss', None, now)
+                if row['score'] <= game['score']:
+                    self._open_game(season, sid, stake_state, row, now)
+            elif counts == (wins + 1, losses):
+                # Won, and the next game has started already; neither score is known.
+                self._close_game(game, 'win', None, now)
+                self._open_game(season, sid, None, row, now)
+            else:
+                self.db.execute("UPDATE events SET result='unknown' WHERE id=?", (game['id'],))
+            return True
+        before = result_counters(previous or {})
+        if None in before:
+            return True
+        wins, losses = before
+        reference = {'score': previous['score'], 'rank': previous['rank'], 'observed_at': previous['observed_at']}
+        if counts == (wins, losses + 1) and row['score'] <= previous['score']:
+            self._open_game(season, sid, reference, row, now)
+        elif counts in ((wins + 1, losses), (wins + 1, losses - 1)):
+            # A win whose stake the radar did not see: with a whole game between two looks the
+            # change is known; ending a stake seen by nobody, it is not.
+            self._record_win(season, sid, reference if counts == (wins + 1, losses) else None, row, now)
+        return True
 
     def ingest_profiles(self, profiles, now=None):
         now = time.time() if now is None else now
@@ -255,14 +385,17 @@ class RankedRadar:
         # When each player last finished a ranked game the radar saw (any time this season).
         last_seen = dict(self.db.execute('SELECT steam_id, MAX(detected_at) FROM events WHERE season=? AND verified=1 '
                                          'GROUP BY steam_id', (self.season,)))
-        latest = {}
-        for event in self.db.execute('''SELECT id,steam_id,before_score,score,before_rank,rank,detected_at,since
-                                        FROM events WHERE season=? AND verified=1
-                                        AND detected_at BETWEEN ? AND ? ORDER BY id DESC''',
-                                     (self.season, now - RECENT_SECONDS, now)):
-            latest.setdefault(event[1], {'id': event[0], 'before_score': event[2], 'score': event[3],
-                'delta': event[3] - event[2], 'before_rank': event[4], 'rank': event[5],
-                'detected_at': event[6], 'since': event[7]})
+        fields = ','.join(EVENT_FIELDS)
+        # Games that ended lately, and games on right now (their stake is booked).
+        latest, in_game = {}, {}
+        for row in self.db.execute(f'''SELECT {fields} FROM events WHERE season=? AND verified=1
+                                       AND result IN ('win','loss') AND detected_at BETWEEN ? AND ?
+                                       ORDER BY detected_at DESC''', (self.season, now - RECENT_SECONDS, now)):
+            latest.setdefault(row[1], event_view(row))
+        for row in self.db.execute(f'''SELECT {fields} FROM events WHERE season=? AND verified=1
+                                       AND result='pending' AND started_at BETWEEN ? AND ?
+                                       ORDER BY started_at DESC''', (self.season, now - IN_GAME_SECONDS, now)):
+            in_game.setdefault(row[1], event_view(row))
         rows = []
         for sid in ids:
             seed, rating = self.roster.get(sid, {}), current.get(sid, {})
@@ -274,8 +407,10 @@ class RankedRadar:
                                           and friend.get('searching_ranked') is True)
             playing = queue or (public_fresh and public.get('in_forts') is True) or (
                 friend_fresh and friend.get('in_forts') is True)
-            recent = latest.get(sid)
-            evidence = 'queue' if queue else 'recent' if recent else 'playing' if playing else 'unknown'
+            recent, game = latest.get(sid), in_game.get(sid)
+            # An open game is always newer than the games that ended before it.
+            evidence = ('queue' if queue else 'match' if game else 'recent' if recent
+                        else 'playing' if playing else 'unknown')
             rating_fresh = 0 <= now - rating.get('rating_checked_at', 0) <= FRESH_SECONDS
             rows.append({'steam_id': sid, 'name': public.get('name') or rating.get('name') or seed.get('name') or sid,
                          'seasons': seed.get('seasons', []), 'fpl': seed.get('fpl', []),
@@ -283,8 +418,9 @@ class RankedRadar:
                          'rank': rating.get('rank') if rating_fresh else None,
                          'score': rating.get('score') if rating_fresh else None,
                          'rating_checked_at': rating.get('rating_checked_at'), 'current_top': current_top, 'in_forts': playing,
-                         'evidence': evidence, 'recent_change': recent, 'last_active_at': last_seen.get(sid)})
-        order = {'queue': 0, 'recent': 1, 'playing': 2, 'unknown': 3}
+                         'evidence': evidence, 'recent_change': recent, 'current_game': game,
+                         'last_active_at': last_seen.get(sid)})
+        order = {'queue': 0, 'recent': 1, 'match': 2, 'playing': 3, 'unknown': 4}
         return sorted(rows, key=lambda row: (TIER_ORDER[row['tier']], order[row['evidence']],
                                             row['rank'] or 999999, row['name'].casefold(), row['steam_id']))
 
@@ -293,7 +429,7 @@ class RankedRadar:
             self._notification = None
             return
         owner = self.owner_getter()
-        levels = {'queue': 3, 'recent': 2, 'playing': 1, 'unknown': 0}
+        levels = EVIDENCE_LEVELS
         alerts = [p for p in self._players(now, self._current_top(now)) if p['steam_id'] != owner and levels[p['evidence']]
                   and notification_eligible(p)]
         changes = [p for p in alerts if levels[p['evidence']] > self._alert_levels.get(p['steam_id'], 0)]
@@ -304,10 +440,10 @@ class RankedRadar:
             evidence = first['evidence']
             changes = [p for p in changes if p['evidence'] == evidence and p['tier'] == first['tier']]
             names = ', '.join(p['name'] for p in changes[:3])
-            ru = {'queue': 'Подтверждён поиск рейтинга', 'recent': 'Замечено изменение рейтинговых очков',
-                  'playing': 'Топ-игроки сейчас в Forts'}[evidence]
-            en = {'queue': 'Ranked search confirmed', 'recent': 'Ranked score changes detected',
-                  'playing': 'Top players are in Forts'}[evidence]
+            ru = {'queue': 'Подтверждён поиск рейтинга', 'recent': 'Только что закончили рейтинговый матч',
+                  'match': 'Играют рейтинговый матч', 'playing': 'Топ-игроки сейчас в Forts'}[evidence]
+            en = {'queue': 'Ranked search confirmed', 'recent': 'Just finished a ranked game',
+                  'match': 'Playing a ranked game', 'playing': 'Top players are in Forts'}[evidence]
             tier_ru = {'fpl': 'FPL · очень высокая опасность', 'top20': 'Топ-20 · высокая опасность',
                        'top80': 'Топ-80 · повышенная опасность', 'current': 'Топ текущего сезона'}[first['tier']]
             tier_en = {'fpl': 'FPL · very high danger', 'top20': 'Top 20 · high danger',
@@ -334,30 +470,25 @@ class RankedRadar:
             top = [] if inactive else self._current_top(now)
             players = self._players(now, top)
             if inactive:
-                players = [dict(p, evidence='unknown', in_forts=False, recent_change=None, rank=None, score=None)
+                players = [dict(p, evidence='unknown', in_forts=False, recent_change=None, current_game=None, rank=None, score=None)
                            for p in players]
             alerts = [p for p in players if p['steam_id'] != owner_id and p['evidence'] != 'unknown']
-            level = ('queue' if any(p['evidence'] == 'queue' for p in alerts) else
-                     'recent' if any(p['evidence'] == 'recent' for p in alerts) else
-                     'playing' if alerts else 'unknown') if status not in ('paused', 'disabled') else 'unknown'
+            level = (max((p['evidence'] for p in alerts), key=EVIDENCE_LEVELS.get, default='unknown')
+                     if status not in ('paused', 'disabled') else 'unknown')
             danger = min((p['tier'] for p in alerts), key=TIER_ORDER.get) if alerts and level != 'unknown' else None
             tiers = [{'id': tier, 'count': sum(p['tier'] == tier for p in players),
                       'active_count': sum(p['tier'] == tier for p in alerts) if level != 'unknown' else 0}
                      for tier in TIER_ORDER]
             next(t for t in tiers if t['id'] == 'current').update(
                 count=len(top), active_count=sum(p['current_top'] for p in alerts))
-            # Finished ranked games of watched players by local hour: when the strong ones play.
+            # Ranked games of watched players by the local hour they started: when the strong ones play.
             hours = [0] * 24
-            for (detected_at,) in self.db.execute('SELECT detected_at FROM events WHERE season=? AND verified=1',
-                                                  (self.season,)):
-                hours[time.localtime(detected_at).tm_hour] += 1
-            events = []
-            for row in self.db.execute('''SELECT id,steam_id,before_score,score,before_rank,rank,detected_at,since
-                                          FROM events WHERE season=? AND verified=1
-                                          ORDER BY id DESC LIMIT 60''', (self.season,)):
-                events.append({'id': row[0], 'steam_id': row[1], 'before_score': row[2], 'score': row[3],
-                               'delta': row[3] - row[2], 'before_rank': row[4], 'rank': row[5],
-                               'detected_at': row[6], 'since': row[7]})
+            for (at,) in self.db.execute('SELECT COALESCE(started_at, detected_at) FROM events '
+                                         'WHERE season=? AND verified=1', (self.season,)):
+                hours[time.localtime(at).tm_hour] += 1
+            events = [event_view(row) for row in self.db.execute(
+                f'SELECT {",".join(EVENT_FIELDS)} FROM events WHERE season=? AND verified=1 '
+                'ORDER BY id DESC LIMIT 60', (self.season,))]
             notification = self._notification if (self.notify and running and self.enabled
                 and self._notification and 0 <= now - self._notification['created_at'] <= FRESH_SECONDS
                 and any(sid != owner_id and notification_eligible(

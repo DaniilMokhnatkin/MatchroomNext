@@ -1,20 +1,30 @@
-// Radar helpers: the finished games of watched players and the hours strong players play.
+// Radar helpers: the ranked games of watched players and the hours strong players play.
 
-/** Two opposite score changes this close together were probably one game between the two. */
+/** Two opposite results this close together were probably one game between the two. */
 export const PAIR_SECONDS = 150;
 
 /**
- * Feed of finished ranked games, newest first. When two watched players moved in
- * opposite directions within PAIR_SECONDS, they probably played each other: one item
- * { kind: 'pair', winner, loser }. Everything else is { kind: 'single', event }.
+ * Forts books both players' stakes when their game starts, so the start times of two
+ * opponents match closely; the end is seen at different moments (a win at once, a loss
+ * only from the final upload or the next game). Pair by the start when both have one.
+ */
+const pairGap = (a, b) => (a.started_at && b.started_at
+  ? Math.abs(a.started_at - b.started_at)
+  : Math.abs(a.detected_at - b.detected_at));
+
+/**
+ * Feed of ranked games, newest first. A win and a loss of two watched players this
+ * close together were probably one game between them: one item { kind: 'pair', winner,
+ * loser }. Everything else is { kind: 'single', event }: games still on (result
+ * 'pending') and older games read before the stake was understood (no result) included.
  */
 export function matchFeed(events = []) {
   // Every winner–loser pair close enough in time, closest first, matched greedily.
-  const winners = events.filter(e => e.delta > 0), losers = events.filter(e => e.delta < 0);
+  const winners = events.filter(e => e.result === 'win'), losers = events.filter(e => e.result === 'loss');
   const candidates = [];
   for (const winner of winners) {
     for (const loser of losers) {
-      const gap = Math.abs(winner.detected_at - loser.detected_at);
+      const gap = pairGap(winner, loser);
       if (winner.steam_id !== loser.steam_id && gap <= PAIR_SECONDS) candidates.push({ winner, loser, gap });
     }
   }

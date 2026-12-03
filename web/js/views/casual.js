@@ -1,7 +1,7 @@
 // Lobby games: ordinary multiplayer matches, counted apart from ranked.
-import { h } from '../lib/dom.js';
+import { h, lazy } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
-import { t, number, percent, duration, time, dayLabel } from '../lib/i18n.js';
+import { t, number, percent, duration, time, dayLabel, getLanguage } from '../lib/i18n.js';
 import {
   playable, filterGames, summarizeCasual, byMode, byMap, teammates, opponents, sortPeople, bestDuo, bestWorst,
   casualFacts, groupEvenings, isRestart, gameDate, MODES,
@@ -186,6 +186,15 @@ function faces(state, players) {
 }
 
 function gameRow(state, game) {
+  // A game never changes; only the names and faces of its players do. The row is built
+  // again only then: the list holds hundreds of rows with up to eight faces each.
+  const people = game.players.filter(p => p.role === 'ally' || p.role === 'opponent');
+  const sig = [game.id, game.result, game.duration, getLanguage(),
+    ...people.map(p => p.steam_id + ':' + (nameOf(p.steam_id, state) || p.name || '') + ':' + (state.profiles[p.steam_id]?.avatar || ''))].join('|');
+  return lazy('a', { key: game.id, sig }, () => gameRowBlock(state, game));
+}
+
+function gameRowBlock(state, game) {
   const mates = game.players.filter(p => p.role === 'ally');
   const rivals = game.players.filter(p => p.role === 'opponent');
   const restart = isRestart(game);
@@ -193,7 +202,7 @@ function gameRow(state, game) {
   const date = gameDate(game);
   const names = list => list.map(p => nameOf(p.steam_id, state) || p.name).filter(Boolean).join(', ');
   return h('a', {
-    key: game.id, class: ['casual-row', { 'is-restart': restart }], 'data-result': result, href: routeHash('replay', game.file),
+    class: ['casual-row', { 'is-restart': restart }], 'data-result': result, href: routeHash('replay', game.file),
     title: [mates.length ? t('withTeam', { names: names(mates) }) : '', t('againstTeam', { names: names(rivals) || '—' })].filter(Boolean).join(' · '),
   },
   h('span', { class: 'recent-mark', 'aria-hidden': 'true' }),

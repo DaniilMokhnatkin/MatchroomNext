@@ -1,6 +1,6 @@
 // Shared UI building blocks. Every screen is assembled from these so that
 // spacing, states and keyboard behaviour stay identical across the app.
-import { h } from '../lib/dom.js';
+import { h, holdDraft } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
 
 export function button({ label, icon: iconName, variant = 'secondary', size = 'md', onClick, disabled = false, title, type = 'button', busy = false, kbd: shortcut, className = '', ...rest }) {
@@ -94,13 +94,34 @@ export function checkChip({ checked, onChange, label, icon: iconName }) {
     h('span', null, label));
 }
 
+const SEARCH_DELAY_MS = 150;
+const searchTimers = new WeakMap();
+
+/**
+ * A search box. Each letter used to re-render the whole app; the filter now follows once
+ * typing pauses for SEARCH_DELAY_MS, and the box keeps what was typed in the meantime.
+ */
 export function searchField({ value, placeholder, onInput, label, id, shortcut }) {
+  const settle = (el, text) => {
+    clearTimeout(searchTimers.get(el));
+    searchTimers.delete(el);
+    holdDraft(el, false);
+    onInput(text);
+  };
   return h('label', { class: 'search-field' },
     icon('search', 'icon-sm'),
     h('input', {
       id, type: 'search', value, placeholder, 'aria-label': label || placeholder, autocomplete: 'off', spellcheck: 'false',
-      onInput: event => onInput(event.target.value),
-      onKeydown(event) { if (event.key === 'Escape' && this.value) { event.stopPropagation(); onInput(''); } },
+      onInput(event) {
+        const el = event.target;
+        holdDraft(el, true);
+        clearTimeout(searchTimers.get(el));
+        searchTimers.set(el, setTimeout(() => settle(el, el.value), SEARCH_DELAY_MS));
+      },
+      onKeydown(event) {
+        if (event.key === 'Escape' && this.value) { event.stopPropagation(); this.value = ''; settle(this, ''); }
+        else if (event.key === 'Enter') settle(this, this.value);
+      },
     }),
     shortcut ? kbd(shortcut) : null);
 }

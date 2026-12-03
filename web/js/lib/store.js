@@ -1,5 +1,13 @@
 // Single application store. set() merges shallowly and schedules one render
 // per animation frame, however many updates arrive in between.
+/** Every key of `patch` already holds the very same value in `target`. */
+function sameAs(target, patch) {
+  for (const key in patch) {
+    if (!Object.is(target[key], patch[key]) || !(key in target)) return false;
+  }
+  return true;
+}
+
 export function createStore(initial) {
   let state = initial;
   const listeners = new Set();
@@ -29,7 +37,7 @@ export function createStore(initial) {
     get: () => state,
     set(update) {
       const patch = typeof update === 'function' ? update(state) : update;
-      if (!patch) return;
+      if (!patch || sameAs(state, patch)) return;
       state = { ...state, ...patch };
       schedule();
     },
@@ -37,6 +45,8 @@ export function createStore(initial) {
     merge(slice, patch) {
       const current = state[slice] || {};
       const next = typeof patch === 'function' ? patch(current) : patch;
+      // An update that changes nothing schedules no render.
+      if (!next || (slice in state && sameAs(current, next))) return;
       state = { ...state, [slice]: { ...current, ...next } };
       schedule();
     },

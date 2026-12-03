@@ -12,10 +12,19 @@ export function gameDate(game) {
   return dateOf(game || {});
 }
 
+// The casual screen and the top bar both ask for this on every render; the games list
+// only changes when the service sends a new one, so the sorted result is kept per list.
+const playableCache = new WeakMap();
+
 /** Multiplayer games recorded from our seat (not as an observer). */
 export function playable(games, ownId) {
-  return sortMatches((games || []).filter(game => game.multiplayer && game.result !== 'observer'
+  if (!games) return [];
+  const cached = playableCache.get(games);
+  if (cached && cached.ownId === ownId) return cached.list;
+  const list = sortMatches(games.filter(game => game.multiplayer && game.result !== 'observer'
     && (!ownId || !game.self_id || game.self_id === ownId)));
+  playableCache.set(games, { ownId, list });
+  return list;
 }
 
 export function modeOf(game) {
